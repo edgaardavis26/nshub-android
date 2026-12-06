@@ -68,6 +68,9 @@ class MissionRunner(
     private var lastStoryContinueMs: Long = 0L
     private var lastStoryNudgeMs: Long = 0L
     private var storyNudgeCount: Int = 0
+    private var lastToxicGoSeenMs: Long = 0L
+    private var lastToxicGoX: Float = 403f
+    private var lastToxicGoY: Float = 150f
 
     private var phase: RunnerPhase = RunnerPhase.GENERAL
     private var phaseUpdatedAtMs: Long = 0L
@@ -102,6 +105,7 @@ class MissionRunner(
         lastStoryContinueMs = 0L
         lastStoryNudgeMs = 0L
         storyNudgeCount = 0
+        lastToxicGoSeenMs = 0L
         phase = RunnerPhase.GENERAL
         phaseUpdatedAtMs = 0L
         idleTicksInPhase = 0
@@ -237,6 +241,7 @@ class MissionRunner(
             lastBattleSightMs = now
             lastStoryContinueMs = 0L
             storyNudgeCount = 0
+            lastToxicGoSeenMs = 0L
 
             val restriction = find("banner_restriction", gray, 0.66f, Roi(110, 40, 260, 90)).matched
             val snapshot = BattleAnalyzer.analyze(frame, attackMatch)
@@ -316,6 +321,7 @@ class MissionRunner(
                 clearBattleState()
                 lastStoryContinueMs = 0L
                 storyNudgeCount = 0
+                lastToxicGoSeenMs = 0L
                 pageFlipCount = 0
                 return fireTap(
                     "open_mission_room",
@@ -389,20 +395,49 @@ class MissionRunner(
         val navHit = checkMissionRoomNavigation(fullScreen, vp, frame, gray, config, now, ::fireTap)
         if (navHit != null) return navHit
 
-        // 5. Exploration / Walk to Mission NPCs & Arrows (blocked for 2.5s right after Mission Success so Village fades safely!)
+        // 5. Exploration / Walk to Mission NPCs & Arrows (blocked for 2.2s right after Mission Success so Village fades safely!)
         if (now >= missionCompletedCooldownUntilMs) {
             val walkStep = detectExplorationTarget(gray, config.missionMode)
             if (walkStep != null) {
                 val (name, match, statusLabel) = walkStep
                 clearBattleState()
                 if (runStartedAtMs == 0L) runStartedAtMs = now
+                val (tapX, tapY) = if (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+                    (name == "arrow_toxic_go" || name == "arrow_go_right")
+                ) {
+                    // Exact verified PC cave-doorway floor offset (below-left of blinking 'Go!' arrow, NOT onto right pillar!)
+                    val dx = (match.centerX - 22.5f).coerceIn(355f, 422f)
+                    val dy = (match.centerY + 39.0f).coerceIn(121f, 190f)
+                    lastToxicGoSeenMs = now
+                    lastToxicGoX = dx
+                    lastToxicGoY = dy
+                    dx to dy
+                } else {
+                    lastToxicGoSeenMs = 0L
+                    match.centerX to match.centerY
+                }
                 return fireTap(
                     actionId = "walk_$name",
                     status = statusLabel,
-                    cx = match.centerX,
-                    cy = match.centerY,
+                    cx = tapX,
+                    cy = tapY,
                     score = match.score,
                     minGapMs = 75L,
+                    nextPhase = RunnerPhase.GENERAL,
+                )
+            }
+            // Blinking Go! arrow memory (4.5s): keep walking into the dark cave doorway even during blink-off frames!
+            if (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+                lastToxicGoSeenMs > 0L &&
+                (now - lastToxicGoSeenMs) < 4500L
+            ) {
+                return fireTap(
+                    actionId = "walk_arrow_toxic_go",
+                    status = "Masuk Pintu Gua",
+                    cx = lastToxicGoX,
+                    cy = lastToxicGoY,
+                    score = 1.0f,
+                    minGapMs = 95L,
                     nextPhase = RunnerPhase.GENERAL,
                 )
             }
