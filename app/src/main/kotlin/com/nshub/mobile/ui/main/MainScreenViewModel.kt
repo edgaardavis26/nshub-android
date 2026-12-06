@@ -182,6 +182,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     fun setAspectMode(mode: DisplayAspectMode) = updateConfig { copy(aspectMode = mode) }
     fun setKeepScreenOn(enabled: Boolean) = updateConfig { copy(keepScreenOn = enabled) }
     fun setDimScreen(enabled: Boolean) = updateConfig { copy(dimScreenWhileRunning = enabled) }
+    fun setLoopIntervalMs(ms: Long) = updateConfig { copy(loopIntervalMs = ms.coerceIn(12L, 400L)) }
 
     private fun updateConfig(transform: BotConfig.() -> BotConfig) {
         val updated = _config.value.transform()

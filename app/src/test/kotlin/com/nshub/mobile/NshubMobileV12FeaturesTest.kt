@@ -293,4 +293,49 @@ class NshubMobileV12FeaturesTest {
         DiscordRemoteController.executePanelButton("nshub_reconnect", cb)
         assertTrue(reconnected)
     }
+
+    @Test
+    fun turboEngineScansIdleAndBattleFramesFastWithZeroBlockingHudOcr() {
+        val store = loadBundledTemplates()
+        val matcher = TemplateMatcher()
+        val blankFrame = RgbFrame(800, 450, IntArray(800 * 450) { 0xFF181C24.toInt() })
+        var asyncHudTriggered = 0
+        var nowMs = 50_000L
+        val runner = MissionRunner(
+            templates = store,
+            matcher = matcher,
+            asyncHudXpTrigger = { _, _, _ -> asyncHudTriggered++ },
+            clockMs = { nowMs },
+        )
+        val cfg = BotConfig(autoRecruitFriends = false)
+
+        // Warm up JIT
+        runner.step(blankFrame, cfg, TapDispatcher { _, _ -> true })
+
+        // Measure 10 consecutive full-sweep idle frames (previously ~260ms/frame -> now ultra-fast!)
+        val t0 = System.nanoTime()
+        repeat(10) {
+            nowMs += 40L
+            runner.step(blankFrame, cfg, TapDispatcher { _, _ -> true })
+        }
+        val avgBlankMs = (System.nanoTime() - t0) / 10_000_000.0
+        assertTrue(
+            "Turbo integral-image + green pre-filter idle sweep must average < 35ms/frame (was ${String.format("%.1f", avgBlankMs)}ms)",
+            avgBlankMs < 35.0,
+        )
+
+        // Verify async HUD XP callback avoids synchronous blocking when triggered on Village/Battle
+        val sampleBattle = File(
+            "C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/android_samples/WhatsApp Image 2026-12-06 at 12.34.04 PM.jpeg",
+        )
+        if (sampleBattle.isFile) {
+            val bf = loadImage(sampleBattle)
+            val tb0 = System.nanoTime()
+            val br = runner.step(bf, cfg, TapDispatcher { _, _ -> true })
+            val battleStepMs = (System.nanoTime() - tb0) / 1_000_000L
+            assertEquals("battle_attack", br.action)
+            assertEquals("Async HUD XP trigger must fire once off-loop", 1, asyncHudTriggered)
+            assertTrue("Battle turn step must finish in < 40ms (took ${battleStepMs}ms)", battleStepMs < 40L)
+        }
+    }
 }

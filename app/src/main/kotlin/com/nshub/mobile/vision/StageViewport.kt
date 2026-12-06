@@ -32,10 +32,8 @@ data class StageViewport(
     /**
      * Fuses crop+resize and grayscale conversion into a single fast pass to cut per-frame latency.
      */
-    fun extractCanonicalWithGray(fullScreen: RgbFrame): Pair<RgbFrame, FloatArray> {
-        val frame = fullScreen.cropAndResize(left, top, width, height, canonicalWidth, canonicalHeight)
-        return frame to frame.toGrayscale()
-    }
+    fun extractCanonicalWithGray(fullScreen: RgbFrame): Pair<RgbFrame, FloatArray> =
+        fullScreen.cropAndResizeWithGray(left, top, width, height, canonicalWidth, canonicalHeight)
 
     companion object {
         const val CANONICAL_W = 480

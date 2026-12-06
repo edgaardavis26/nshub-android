@@ -237,7 +237,8 @@ class FloatingHudController(
             val avgStr = XpProgressTracker.formatDurationShort(metrics.avgRunSeconds)
             val xpStr = if (metrics.xpPerHour > 0) " · ${XpProgressTracker.formatCompactXp(metrics.xpPerHour.toLong())}/j" else ""
             val teamStr = metrics.teamCount?.let { " · 👥$it/${metrics.teamMax}" } ?: ""
-            statsText?.text = "Run ${metrics.runsCompleted} · Avg $avgStr$xpStr$teamStr"
+            val scanStr = if (metrics.lastScanMs > 0) " · ${metrics.lastScanMs}ms" else ""
+            statsText?.text = "Run ${metrics.runsCompleted} · Avg $avgStr$xpStr$teamStr$scanStr"
 
             runButton?.apply {
                 text = if (running) "⏸ Jeda" else "▶ Mulai"

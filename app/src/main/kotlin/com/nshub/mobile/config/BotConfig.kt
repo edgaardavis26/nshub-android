@@ -328,7 +328,7 @@ data class BotConfig(
     val aspectMode: DisplayAspectMode = DisplayAspectMode.AUTO_BLACKBAR_5_3,
     val keepScreenOn: Boolean = true,
     val dimScreenWhileRunning: Boolean = false,
-    val loopIntervalMs: Long = 45L,
+    val loopIntervalMs: Long = 18L,
 ) {
     fun effectiveGrade(): MissionGrade =
         if (missionMode == MissionMode.CUSTOM_MISSION) customMissionGrade else missionMode.grade
@@ -343,6 +343,9 @@ data class BotConfig(
 
     companion object {
         private const val PREFS_NAME = "nshub_mobile_prefs"
+
+        @Volatile
+        private var cachedConfig: BotConfig? = null
 
         const val DEFAULT_MARKDOWN_SCRIPT = """# Level 80 ala Edgar
 - Jangan pakai charge
@@ -373,6 +376,7 @@ data class BotConfig(
             ?: listOf(1, 2)
 
         fun load(context: Context): BotConfig {
+            cachedConfig?.let { return it }
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val parsedOrder = parseSlotList(
                 prefs.getString("custom_slot_order", null),
@@ -382,7 +386,7 @@ data class BotConfig(
                 prefs.getString("custom_wave12_order", null),
                 listOf("ATTACK"),
             )
-            return BotConfig(
+            val loaded = BotConfig(
                 missionMode = MissionMode.fromId(prefs.getString("mission_mode", null)),
                 customMissionGrade = MissionGrade.fromId(prefs.getString("custom_mission_grade", null)),
                 customMissionTitle = prefs.getString("custom_mission_title", "") ?: "",
@@ -422,11 +426,14 @@ data class BotConfig(
                 aspectMode = DisplayAspectMode.fromId(prefs.getString("aspect_mode", null)),
                 keepScreenOn = prefs.getBoolean("keep_screen_on", true),
                 dimScreenWhileRunning = prefs.getBoolean("dim_screen", false),
-                loopIntervalMs = prefs.getLong("loop_interval_ms", 45L).coerceIn(30L, 400L),
+                loopIntervalMs = prefs.getLong("loop_interval_ms_v2", 18L).coerceIn(12L, 400L),
             )
+            cachedConfig = loaded
+            return loaded
         }
 
         fun save(context: Context, config: BotConfig) {
+            cachedConfig = config
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString("mission_mode", config.missionMode.id)
@@ -468,7 +475,7 @@ data class BotConfig(
                 .putString("aspect_mode", config.aspectMode.id)
                 .putBoolean("keep_screen_on", config.keepScreenOn)
                 .putBoolean("dim_screen", config.dimScreenWhileRunning)
-                .putLong("loop_interval_ms", config.loopIntervalMs)
+                .putLong("loop_interval_ms_v2", config.loopIntervalMs)
                 .apply()
         }
     }

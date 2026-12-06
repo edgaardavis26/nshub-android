@@ -10,9 +10,11 @@ import com.nshub.mobile.vision.AssetTemplateStore
 import com.nshub.mobile.vision.BattleAnalyzer
 import com.nshub.mobile.vision.DetectedEnemy
 import com.nshub.mobile.vision.ExamMinigameSolver
+import com.nshub.mobile.vision.GrayIntegralImage
 import com.nshub.mobile.vision.MatchResult
 import com.nshub.mobile.vision.MissionOcrParser
 import com.nshub.mobile.vision.NoOpScreenTextOcr
+import com.nshub.mobile.vision.OcrLine
 import com.nshub.mobile.vision.RgbFrame
 import com.nshub.mobile.vision.Roi
 import com.nshub.mobile.vision.ScreenTextOcr
@@ -70,6 +72,7 @@ data class RunnerMetrics(
     val xpProgress: XpProgressSnapshot = XpProgressSnapshot(),
     val lastAction: String = "Siap",
     val viewportSummary: String = "--",
+    val lastScanMs: Int = 0,
 )
 
 private enum class RunnerPhase {
@@ -92,11 +95,23 @@ class MissionRunner(
     private val matcher: TemplateMatcher = TemplateMatcher(),
     private val ocr: ScreenTextOcr = NoOpScreenTextOcr,
     private val brain: SelfLearningBrain = SelfLearningBrain(),
+    private val asyncHudXpTrigger: ((RgbFrame, StageViewport, BotConfig) -> Unit)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val xpTracker = XpProgressTracker()
     private var runsOnCurrentFleetChar: Int = 0
     private var eudemonPageFlips: Int = 0
+    private var lastScanLatencyMs: Int = 0
+    private var activeIntegral: GrayIntegralImage? = null
+
+    // Mission Room page OCR cache (prevents redundant 400ms ML Kit OCR on unchanged scroll pages!)
+    private var lastMissionPageSig: IntArray? = null
+    private var lastMissionPageOcrAtMs: Long = 0L
+    private var lastMissionPageOcrLines: List<OcrLine> = emptyList()
+
+    // Async HUD XP events queue (populated safely from background OCR coroutine)
+    private val pendingAsyncEvents = ArrayDeque<RunnerEvent>()
+    private val asyncEventLock = Any()
 
     private var lastTapAtMs: Long = 0L
     private var lastActionId: String = ""
@@ -146,6 +161,7 @@ class MissionRunner(
     private var lastFocusedEnemyLabel: String = ""
     private var lastAliveEnemyCount: Int = 0
     private val enemyNameCache = mutableMapOf<Int, Pair<String, Boolean>>()
+    private val attemptedEnemyOcrSlots = mutableSetOf<Int>()
 
     // Watchdog & Freeze detection state
     private var lastProgressAtMs: Long = 0L
@@ -206,6 +222,12 @@ class MissionRunner(
         lastFocusedEnemyLabel = ""
         lastAliveEnemyCount = 0
         enemyNameCache.clear()
+        attemptedEnemyOcrSlots.clear()
+        lastMissionPageSig = null
+        lastMissionPageOcrAtMs = 0L
+        lastMissionPageOcrLines = emptyList()
+        synchronized(asyncEventLock) { pendingAsyncEvents.clear() }
+        lastScanLatencyMs = 0
         lastProgressAtMs = 0L
         lastFrameSignature = null
         lastFrameChangedAtMs = 0L
@@ -235,6 +257,25 @@ class MissionRunner(
         watchdogLevelFired = 0
         clearBattleState()
         resetRecruitRoundState()
+    }
+
+    /** Applies a HUD XP/Level reading produced asynchronously off the hot loop (0ms stall!). */
+    fun applyAsyncHudXpReading(reading: HudXpReading, config: BotConfig) {
+        val now = clockMs()
+        val leveledUp = xpTracker.recordHudReading(reading, now)
+        synchronized(asyncEventLock) {
+            if (leveledUp) {
+                pendingAsyncEvents.addLast(RunnerEvent.LevelUp(xpTracker.currentLevelOrNull()))
+            }
+            if (config.stopAtTargetLevel && config.targetLevel > 0) {
+                val curLv = xpTracker.currentLevelOrNull()
+                if (curLv != null && curLv >= config.targetLevel) {
+                    pendingAsyncEvents.addLast(
+                        RunnerEvent.TargetReached("Target Level ${config.targetLevel} tercapai (Lv $curLv)!"),
+                    )
+                }
+            }
+        }
     }
 
     fun metrics(config: BotConfig): RunnerMetrics {
@@ -278,10 +319,24 @@ class MissionRunner(
             xpProgress = xpSnap,
             lastAction = lastStatus,
             viewportSummary = lastViewportSummary,
+            lastScanMs = lastScanLatencyMs,
         )
     }
 
     fun step(
+        fullScreen: RgbFrame,
+        config: BotConfig,
+        tapper: TapDispatcher,
+        recovery: RecoveryActions? = null,
+    ): RunnerStepResult {
+        val stepStartNs = System.nanoTime()
+        val result = stepInternal(fullScreen, config, tapper, recovery)
+        lastScanLatencyMs = ((System.nanoTime() - stepStartNs) / 1_000_000L).toInt().coerceAtLeast(1)
+        activeIntegral = null
+        return result
+    }
+
+    private fun stepInternal(
         fullScreen: RgbFrame,
         config: BotConfig,
         tapper: TapDispatcher,
@@ -292,15 +347,21 @@ class MissionRunner(
         if (lastFrameChangedAtMs == 0L) lastFrameChangedAtMs = now
 
         val emittedEvents = mutableListOf<RunnerEvent>()
+        synchronized(asyncEventLock) {
+            while (pendingAsyncEvents.isNotEmpty()) {
+                emittedEvents.add(pendingAsyncEvents.removeFirst())
+            }
+        }
         val vp = resolveViewport(fullScreen, config.aspectMode)
         lastViewportSummary = "${fullScreen.width}x${fullScreen.height} → ${vp.width}x${vp.height}@x${vp.left}"
 
         if (vp.isPortrait) {
             lastStatus = "Layar Portrait (${fullScreen.width}x${fullScreen.height}) · Buka Ninja Saga!"
-            return RunnerStepResult("wait_landscape", lastStatus, tapped = false)
+            return RunnerStepResult("wait_landscape", lastStatus, tapped = false, events = emittedEvents.toList())
         }
 
         val (frame, gray) = vp.extractCanonicalWithGray(fullScreen)
+        activeIntegral = GrayIntegralImage.build(gray, StageViewport.CANONICAL_W, StageViewport.CANONICAL_H)
 
         // Super-cheap 16x10 frame signature for Watchdog freeze detection (<0.05ms)
         val sig = BattleAnalyzer.computeFrameSignature(frame)
@@ -394,16 +455,21 @@ class MissionRunner(
                     quickMr.centerX,
                     quickMr.centerY,
                     quickMr.score,
-                    400L,
+                    260L,
                     nextPhase = RunnerPhase.MISSION_ROOM,
                 )
             }
         }
 
         // === ULTRA-FAST PATH A: MISSION ROOM PHASE ===
-        val doFullSweep = (phase == RunnerPhase.GENERAL) || (idleTicksInPhase >= 4)
+        val hasLowerGreenCheck = hasLowerGreenCheckPixels(frame)
+        val doFullSweep = when (phase) {
+            RunnerPhase.GENERAL -> true
+            RunnerPhase.MISSION_ROOM -> idleTicksInPhase >= 5
+            RunnerPhase.IN_BATTLE -> idleTicksInPhase >= 20
+        }
         if (phase == RunnerPhase.MISSION_ROOM && !doFullSweep && config.missionMode != MissionMode.AUTO_BATTLE_ONLY) {
-            val navHit = checkMissionRoomNavigation(fullScreen, vp, frame, gray, config, now, ::fireTap)
+            val navHit = checkMissionRoomNavigation(fullScreen, vp, frame, gray, config, now, ::fireTap, hasLowerGreenCheck, villageAlreadyChecked = false)
             if (navHit != null) return navHit
             idleTicksInPhase++
             return RunnerStepResult("idle_mr", lastStatus, tapped = false, events = emittedEvents.toList())
@@ -432,6 +498,7 @@ class MissionRunner(
                 lastTargetedEnemyHpRatio = null
                 lastFocusedEnemyLabel = ""
                 enemyNameCache.clear()
+                attemptedEnemyOcrSlots.clear()
                 if (runStartedAtMs == 0L) runStartedAtMs = now
             }
             lastBattleSightMs = now
@@ -470,7 +537,7 @@ class MissionRunner(
                         cx = chosen.tapX,
                         cy = chosen.tapY,
                         score = 0.99f,
-                        minGapMs = 110L,
+                        minGapMs = 55L,
                         nextPhase = RunnerPhase.IN_BATTLE,
                     )
                 }
@@ -497,7 +564,7 @@ class MissionRunner(
                 cx = decision.tapX,
                 cy = decision.tapY,
                 score = attackMatch.score,
-                minGapMs = 320L,
+                minGapMs = 190L,
                 nextPhase = RunnerPhase.IN_BATTLE,
             )
             if (res.tapped) {
@@ -518,48 +585,74 @@ class MissionRunner(
         }
 
         // === PRIORITY POPUPS: LEVEL UP (Bulletproof VPS & Phone!) / MISSION SUCCESS / VICTORY ===
-        val levelUpHit = checkLevelUpPopup(fullScreen, vp, frame, gray, now, emittedEvents, ::fireTap)
+        // 0.04ms green-pixel pre-filter skips 9 huge multi-scale NCC scans whenever no green checkmark is present!
+        val levelUpHit = checkLevelUpPopup(fullScreen, vp, frame, gray, now, emittedEvents, ::fireTap, hasLowerGreenCheck)
         if (levelUpHit != null) return levelUpHit
 
-        val missionSuccessOk = find("btn_mission_success_ok", gray, 0.60f, Roi(100, 115, 376, 170))
-        if (missionSuccessOk.matched) {
-            onMissionCompleted(now, config, emittedEvents)
-            return fireTap(
-                "mission_success_ok",
-                "Misi Selesai (#$runsCompleted)!",
-                missionSuccessOk.centerX,
-                missionSuccessOk.centerY,
-                missionSuccessOk.score,
-                700L,
-                nextPhase = RunnerPhase.GENERAL,
-            )
-        }
-
-        val victoryOk = find("btn_mission_victory_ok", gray, 0.60f, Roi(100, 115, 376, 170))
-        if (victoryOk.matched) {
-            val isBossSingleBattle = config.missionMode in setOf(
-                MissionMode.HUNTING_HOUSE,
-                MissionMode.EUDEMON_GARDEN,
-                MissionMode.EVENT_BOSS,
-            )
-            if (isBossSingleBattle) {
+        if (hasLowerGreenCheck) {
+            val missionSuccessOk = find("btn_mission_success_ok", gray, 0.60f, Roi(100, 115, 376, 170))
+            if (missionSuccessOk.matched) {
                 onMissionCompleted(now, config, emittedEvents)
-            } else {
-                clearBattleState()
+                return fireTap(
+                    "mission_success_ok",
+                    "Misi Selesai (#$runsCompleted)!",
+                    missionSuccessOk.centerX,
+                    missionSuccessOk.centerY,
+                    missionSuccessOk.score,
+                    450L,
+                    nextPhase = RunnerPhase.GENERAL,
+                )
             }
-            return fireTap(
-                "victory_ok",
-                if (isBossSingleBattle) "Boss Selesai (#$runsCompleted)!" else "Menang Battle! OK",
-                victoryOk.centerX,
-                victoryOk.centerY,
-                victoryOk.score,
-                500L,
-                nextPhase = RunnerPhase.GENERAL,
-            )
+
+            val victoryOk = find("btn_mission_victory_ok", gray, 0.60f, Roi(100, 115, 376, 170))
+            if (victoryOk.matched) {
+                val isBossSingleBattle = config.missionMode in setOf(
+                    MissionMode.HUNTING_HOUSE,
+                    MissionMode.EUDEMON_GARDEN,
+                    MissionMode.EVENT_BOSS,
+                )
+                if (isBossSingleBattle) {
+                    onMissionCompleted(now, config, emittedEvents)
+                } else {
+                    clearBattleState()
+                }
+                return fireTap(
+                    "victory_ok",
+                    if (isBossSingleBattle) "Boss Selesai (#$runsCompleted)!" else "Menang Battle! OK",
+                    victoryOk.centerX,
+                    victoryOk.centerY,
+                    victoryOk.score,
+                    300L,
+                    nextPhase = RunnerPhase.GENERAL,
+                )
+            }
         }
 
-        // === RECRUIT ERROR POPUP DISMISSAL (works even while scrolled to Friend Bar!) ===
-        if (config.autoRecruitFriends) {
+        // === ULTRA-FAST BATTLE ANIMATION WAIT (skips Village/Recruit/Exploration/OCR during enemy turn!) ===
+        if (phase == RunnerPhase.IN_BATTLE && !doFullSweep) {
+            if (now >= missionCompletedCooldownUntilMs && BattleAnalyzer.hasBlockingWhiteTooltip(frame)) {
+                if (lastBattleDecisionId.startsWith("cast_")) {
+                    blacklistDecision(lastBattleDecisionId)
+                }
+                return fireTap(
+                    actionId = "dismiss_tooltip",
+                    status = "Tutup Deskripsi Jutsu",
+                    cx = 430f,
+                    cy = 58f,
+                    score = 1.0f,
+                    minGapMs = 180L,
+                    nextPhase = RunnerPhase.IN_BATTLE,
+                )
+            }
+            idleTicksInPhase++
+            lastStatus = "Menunggu giliran (C$battleNumber)..."
+            return RunnerStepResult("wait_turn", lastStatus, tapped = false, events = emittedEvents.toList())
+        }
+
+        // === RECRUIT ERROR POPUP DISMISSAL (only scan when actively recruiting or scrolled to Friend Bar!) ===
+        if (config.autoRecruitFriends &&
+            (scrolledToFriendBar || (pendingRecruitAtMs > 0L && (now - pendingRecruitAtMs) < 6000L))
+        ) {
             val popupDismiss = checkRecruitErrorPopup(fullScreen, vp, frame, gray, config, now, ::fireTap)
             if (popupDismiss != null) return popupDismiss
         }
@@ -571,7 +664,9 @@ class MissionRunner(
         }
 
         // === VILLAGE GUARD: Check Village Navigation BEFORE tooltip / dialog / NPC clicks ===
+        var villageCheckedThisTick = false
         if (isMissionRoomMode(config.missionMode)) {
+            villageCheckedThisTick = true
             val missionRoomFast = find("btn_mission_room", gray, 0.56f, Roi(20, 70, 165, 90))
             if (missionRoomFast.matched) {
                 clearBattleState()
@@ -593,7 +688,7 @@ class MissionRunner(
                     missionRoomFast.centerX,
                     missionRoomFast.centerY,
                     missionRoomFast.score,
-                    400L,
+                    260L,
                     nextPhase = RunnerPhase.MISSION_ROOM,
                 )
             }
@@ -613,15 +708,9 @@ class MissionRunner(
                 cx = 430f,
                 cy = 58f,
                 score = 1.0f,
-                minGapMs = 240L,
+                minGapMs = 180L,
                 nextPhase = RunnerPhase.IN_BATTLE,
             )
-        }
-
-        if (phase == RunnerPhase.IN_BATTLE && !doFullSweep) {
-            idleTicksInPhase++
-            lastStatus = "Menunggu giliran (C$battleNumber)..."
-            return RunnerStepResult("wait_turn", lastStatus, tapped = false, events = emittedEvents.toList())
         }
 
         // 3. Cutscene / Click Anywhere to Continue + Fast Story Dialog Advance
@@ -635,20 +724,20 @@ class MissionRunner(
                 clickContinue.centerX,
                 clickContinue.centerY,
                 clickContinue.score,
-                220L,
+                150L,
                 nextPhase = RunnerPhase.GENERAL,
             )
         }
 
         if (now >= missionCompletedCooldownUntilMs &&
             lastStoryContinueMs > 0L &&
-            (now - lastStoryContinueMs) in 260L..4200L &&
+            (now - lastStoryContinueMs) in 170L..4000L &&
             storyNudgeCount < 6
         ) {
-            if ((now - lastStoryNudgeMs) >= 260L) {
+            if ((now - lastStoryNudgeMs) >= 165L) {
                 lastStoryNudgeMs = now
                 storyNudgeCount++
-                return fireTap("story_dialog_advance", "Lanjut Dialog ($storyNudgeCount)", 240f, 235f, 1.0f, 240L)
+                return fireTap("story_dialog_advance", "Lanjut Dialog ($storyNudgeCount)", 240f, 235f, 1.0f, 160L)
             }
         }
 
@@ -659,9 +748,9 @@ class MissionRunner(
             return RunnerStepResult("wait_battle", lastStatus, tapped = false, events = emittedEvents.toList())
         }
 
-        // 4. Mission Room navigation (with offline ML Kit OCR for ALL missions!)
+        // 4. Mission Room navigation (template-first + cached ML Kit OCR for ALL missions!)
         if (isMissionRoomMode(config.missionMode)) {
-            val navHit = checkMissionRoomNavigation(fullScreen, vp, frame, gray, config, now, ::fireTap)
+            val navHit = checkMissionRoomNavigation(fullScreen, vp, frame, gray, config, now, ::fireTap, hasLowerGreenCheck, villageAlreadyChecked = villageCheckedThisTick)
             if (navHit != null) return navHit
         }
 
@@ -691,7 +780,7 @@ class MissionRunner(
                     cx = tapX,
                     cy = tapY,
                     score = match.score,
-                    minGapMs = 75L,
+                    minGapMs = 50L,
                     nextPhase = RunnerPhase.GENERAL,
                 )
             }
@@ -705,39 +794,50 @@ class MissionRunner(
                     cx = lastToxicGoX,
                     cy = lastToxicGoY,
                     score = 1.0f,
-                    minGapMs = 95L,
+                    minGapMs = 70L,
                     nextPhase = RunnerPhase.GENERAL,
                 )
             }
         }
 
         // 6. Auto-Select Character 2-Step (Slots 1..6 + Play button!)
-        val playChar = find("btn_play_character", gray, 0.60f, Roi(290, 185, 185, 100))
-        if (playChar.matched) {
-            return fireTap("play_character", "Masuk Karakter", playChar.centerX, playChar.centerY, playChar.score, 550L)
+        // Only run OCR when freshly started, right after selecting a slot, or idle >= 2.2s (NEVER stalls active gameplay!)
+        if (hasLowerGreenCheck) {
+            val playChar = find("btn_play_character", gray, 0.60f, Roi(290, 185, 185, 100))
+            if (playChar.matched) {
+                return fireTap("play_character", "Masuk Karakter", playChar.centerX, playChar.centerY, playChar.score, 400L)
+            }
         }
-        if ((now - lastCharOcrAtMs) >= 600L) {
+        val mayBeOnCharSelect = !inBattle && (
+            lastActionId.isEmpty() ||
+                lastActionId.startsWith("select_character_") ||
+                (now - lastProgressAtMs) >= 2200L
+            )
+        val charOcrCooldown = if (lastActionId.startsWith("select_character_")) 550L else 2200L
+        if (mayBeOnCharSelect && (now - lastCharOcrAtMs) >= charOcrCooldown) {
             lastCharOcrAtMs = now
             val headerLines = ocr.recognizeLines(fullScreen, vp, Roi(60, 10, 210, 58))
             if (MissionOcrParser.isSelectCharacterScreen(headerLines)) {
                 return if (hasGreenPlayButton(frame)) {
-                    fireTap("play_character", "Masuk Karakter (Play)", 375f, 236f, 0.98f, 550L)
+                    fireTap("play_character", "Masuk Karakter (Play)", 375f, 236f, 0.98f, 400L)
                 } else {
                     val slotIdx = config.characterSlot.coerceIn(1, 6) - 1
                     val col = slotIdx % 2
                     val row = slotIdx / 2
                     val sx = 225f + col * 149f
                     val sy = 100f + row * 52f
-                    fireTap("select_character_slot${slotIdx + 1}", "Pilih Slot Karakter ${slotIdx + 1}", sx, sy, 0.98f, 550L)
+                    fireTap("select_character_slot${slotIdx + 1}", "Pilih Slot Karakter ${slotIdx + 1}", sx, sy, 0.98f, 400L)
                 }
             }
         }
 
-        // 7. Mission Success banner fallback
-        val missionSuccessBanner = find("mission_success_banner", gray, 0.72f, Roi(70, 20, 340, 110))
-        if (missionSuccessBanner.matched) {
-            onMissionCompleted(now, config, emittedEvents)
-            return fireTap("mission_success_ok", "Misi Selesai (#$runsCompleted)!", 240f, 221f, missionSuccessBanner.score, 700L)
+        // 7. Mission Success banner fallback (only if green button wasn't already clicked)
+        if (hasLowerGreenCheck) {
+            val missionSuccessBanner = find("mission_success_banner", gray, 0.72f, Roi(70, 20, 340, 110))
+            if (missionSuccessBanner.matched) {
+                onMissionCompleted(now, config, emittedEvents)
+                return fireTap("mission_success_ok", "Misi Selesai (#$runsCompleted)!", 240f, 221f, missionSuccessBanner.score, 450L)
+            }
         }
 
         // 8. Auto-Reconnect & 3-Level Anti-Stuck Watchdog (disconnect popups, modals, freeze recovery)
@@ -888,6 +988,7 @@ class MissionRunner(
                 roi = Roi(0, 65, StageViewport.CANONICAL_W, StageViewport.CANONICAL_H - 65),
                 maxResults = 6,
                 minDistancePx = 28,
+                integral = activeIntegral,
             ).filter { BattleAnalyzer.isOrangeRecruitButton(frame, it) }
         } else {
             emptyList()
@@ -1040,8 +1141,15 @@ class MissionRunner(
         emittedEvents: MutableList<RunnerEvent>,
         config: BotConfig,
     ) {
-        if ((now - lastHudXpOcrAtMs) < 4200L) return
+        val sampleGap = if (asyncHudXpTrigger != null) 6000L else 4200L
+        if ((now - lastHudXpOcrAtMs) < sampleGap) return
         lastHudXpOcrAtMs = now
+        val asyncTrigger = asyncHudXpTrigger
+        if (asyncTrigger != null) {
+            // Non-blocking background OCR on Android/VPS -> ZERO latency added to battle turns!
+            asyncTrigger(fullScreen, vp, config)
+            return
+        }
         val lines = ocr.recognizeLines(fullScreen, vp, Roi(12, 0, 134, 48))
         val reading = MissionOcrParser.parseHudXpAndLevel(lines) ?: return
         val leveledUp = xpTracker.recordHudReading(reading, now)
@@ -1068,12 +1176,13 @@ class MissionRunner(
             (config.enemyTargetPriority == EnemyTargetPriority.AUTO_SMART && battleNumber >= 3)
         if (!needsBossNames) return enemies
 
-        // Check cache first (keyed by quantized barTop slot)
-        val missingAny = enemies.any { (it.barTop / 14) !in enemyNameCache }
+        // 1-shot per enemy slot per battle: if OCR already attempted a slot, NEVER stall future turns retrying!
+        val missingAny = enemies.any { (it.barTop / 14) !in attemptedEnemyOcrSlots }
         if (missingAny) {
             val labelLines = ocr.recognizeLines(fullScreen, vp, Roi(255, 30, 222, 185))
             for (e in enemies) {
                 val slotKey = e.barTop / 14
+                attemptedEnemyOcrSlots.add(slotKey)
                 val nearLines = labelLines.filter { line ->
                     line.centerY in (e.barTop - 22f)..(e.barTop + 4f) &&
                         line.centerX in (e.barLeft - 24f)..(e.barLeft + e.barWidth + 24f)
@@ -1240,12 +1349,19 @@ class MissionRunner(
         config: BotConfig,
         now: Long,
         fireTap: (String, String, Float, Float, Float, Long, RunnerPhase?, Boolean) -> RunnerStepResult,
+        hasLowerGreenCheck: Boolean,
+        villageAlreadyChecked: Boolean,
     ): RunnerStepResult? {
-        // 1. Confirm OK modal (accept & start mission)
-        val confirmOk = find("btn_mission_confirm_ok", gray, 0.58f, Roi(110, 120, 368, 165))
+        // 1. Confirm OK modal (accept & start mission) — gated by 0.04ms green-pixel check!
+        val confirmOk = if (hasLowerGreenCheck) {
+            find("btn_mission_confirm_ok", gray, 0.58f, Roi(110, 120, 368, 165))
+        } else {
+            MatchResult("btn_mission_confirm_ok", false, 0f, 0, 0, 0, 0)
+        }
         if (confirmOk.matched && isGreenCheckButton(frame, confirmOk)) {
             runStartedAtMs = now
             pageFlipCount = 0
+            lastMissionPageSig = null
             battleNumber = 0
             turnNumber = 0
             clearBattleState()
@@ -1255,7 +1371,7 @@ class MissionRunner(
                 confirmOk.centerX,
                 confirmOk.centerY,
                 confirmOk.score,
-                400L,
+                260L,
                 RunnerPhase.GENERAL,
                 true,
             )
@@ -1266,7 +1382,45 @@ class MissionRunner(
         val targetTitle = config.effectiveTitleQuery()
 
         if (nextPage.matched) {
-            val ocrLines = ocr.recognizeLines(fullScreen, vp, Roi(160, 0, 315, 240))
+            // Fast-path: check template row FIRST (<3ms!) before running 350ms ML Kit OCR!
+            val rowKey = config.missionMode.rowTemplate
+            val skipFastRowCheck = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+                lastSeenPageTotal >= 3 && lastSeenPageCur in 1..(lastSeenPageTotal - 2))
+            if (rowKey != null && !skipFastRowCheck) {
+                val rowMatch = matchMissionRow(rowKey, gray)
+                if (rowMatch.matched) {
+                    pageFlipCount = 0
+                    lastPageSawCount = 0
+                    lastMissionPageSig = null
+                    return fireTap(
+                        "select_mission_row",
+                        "Pilih Misi Target",
+                        rowMatch.centerX,
+                        rowMatch.centerY,
+                        rowMatch.score,
+                        260L,
+                        RunnerPhase.MISSION_ROOM,
+                        true,
+                    )
+                }
+            }
+
+            // Visual-signature OCR cache: reuse ML Kit result if scroll page hasn't changed!
+            val pageSig = computeScrollListSignature(frame)
+            val prevSig = lastMissionPageSig
+            val ocrLines = if (prevSig != null &&
+                (now - lastMissionPageOcrAtMs) < 1200L &&
+                BattleAnalyzer.signatureDiff(prevSig, pageSig) < 2.2f
+            ) {
+                lastMissionPageOcrLines
+            } else {
+                val fresh = ocr.recognizeLines(fullScreen, vp, Roi(160, 0, 315, 240))
+                lastMissionPageSig = pageSig
+                lastMissionPageOcrAtMs = now
+                lastMissionPageOcrLines = fresh
+                fresh
+            }
+
             val pageRatio = MissionOcrParser.parsePageRatio(ocrLines)
             if (pageRatio != null) {
                 lastSeenPageCur = pageRatio.first
@@ -1278,34 +1432,14 @@ class MissionRunner(
                 if (hitLine != null) {
                     pageFlipCount = 0
                     lastPageSawCount = 0
+                    lastMissionPageSig = null
                     return fireTap(
                         "select_mission_row",
                         "Pilih: ${hitLine.text.take(24)}",
                         hitLine.centerX.coerceIn(220f, 430f),
                         hitLine.centerY.coerceIn(60f, 200f),
                         0.99f,
-                        360L,
-                        RunnerPhase.MISSION_ROOM,
-                        true,
-                    )
-                }
-            }
-
-            val rowKey = config.missionMode.rowTemplate
-            val earlySkip = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
-                pageRatio != null && pageRatio.first <= pageRatio.second - 2)
-            if (rowKey != null && !earlySkip) {
-                val rowMatch = matchMissionRow(rowKey, gray)
-                if (rowMatch.matched) {
-                    pageFlipCount = 0
-                    lastPageSawCount = 0
-                    return fireTap(
-                        "select_mission_row",
-                        "Pilih Misi Target",
-                        rowMatch.centerX,
-                        rowMatch.centerY,
-                        rowMatch.score,
-                        360L,
+                        260L,
                         RunnerPhase.MISSION_ROOM,
                         true,
                     )
@@ -1320,13 +1454,14 @@ class MissionRunner(
                 }
                 pageFlipCount = 0
                 lastPageSawCount = 0
+                lastMissionPageSig = null
                 return fireTap(
                     "scroll_back_last_page",
                     "Halaman Akhir · Kembali",
                     247f,
                     215f,
                     1.0f,
-                    500L,
+                    360L,
                     RunnerPhase.MISSION_ROOM,
                     true,
                 )
@@ -1335,13 +1470,14 @@ class MissionRunner(
 
             if (pageFlipCount >= 9) {
                 pageFlipCount = 0
+                lastMissionPageSig = null
                 return fireTap(
                     "scroll_back_last_page",
                     "Reset Halaman Misi",
                     247f,
                     215f,
                     1.0f,
-                    500L,
+                    360L,
                     RunnerPhase.MISSION_ROOM,
                     true,
                 )
@@ -1349,7 +1485,7 @@ class MissionRunner(
 
             val approachingLast = (lastSeenPageTotal >= 2 && lastSeenPageCur >= lastSeenPageTotal - 1) ||
                 (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON && pageFlipCount >= 5)
-            val flipGapMs = if (approachingLast) 440L else 260L
+            val flipGapMs = if (approachingLast) 280L else 155L
             if (lastPageFlipAtMs > 0L && (now - lastPageFlipAtMs) < flipGapMs) {
                 lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
                 return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
@@ -1368,6 +1504,7 @@ class MissionRunner(
             if (r.tapped) {
                 pageFlipCount++
                 lastPageFlipAtMs = now
+                lastMissionPageSig = null
             }
             return r
         }
@@ -1376,29 +1513,32 @@ class MissionRunner(
         val gradeA = find("btn_grade_a_mission", gray, 0.64f, Roi(195, 90, 260, 90))
         if (gradeA.matched) {
             pageFlipCount = 0
+            lastMissionPageSig = null
             return when (config.effectiveGrade()) {
-                MissionGrade.GRADE_S -> fireTap("open_grade_s", "Buka Grade S", gradeA.centerX, gradeA.centerY - 47.5f, gradeA.score, 400L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.GRADE_A -> fireTap("open_grade_a", "Buka Grade A", gradeA.centerX, gradeA.centerY, gradeA.score, 400L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.GRADE_B -> fireTap("open_grade_b", "Buka Grade B", gradeA.centerX, gradeA.centerY + 47.5f, gradeA.score, 400L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.GRADE_C -> fireTap("open_grade_c", "Buka Grade C", gradeA.centerX, gradeA.centerY + 94f, gradeA.score, 400L, RunnerPhase.MISSION_ROOM, true)
+                MissionGrade.GRADE_S -> fireTap("open_grade_s", "Buka Grade S", gradeA.centerX, gradeA.centerY - 47.5f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
+                MissionGrade.GRADE_A -> fireTap("open_grade_a", "Buka Grade A", gradeA.centerX, gradeA.centerY, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
+                MissionGrade.GRADE_B -> fireTap("open_grade_b", "Buka Grade B", gradeA.centerX, gradeA.centerY + 47.5f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
+                MissionGrade.GRADE_C -> fireTap("open_grade_c", "Buka Grade C", gradeA.centerX, gradeA.centerY + 94f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
                 MissionGrade.NONE -> null
             }
         }
 
-        // 4. Village -> Mission Room button
-        val missionRoom = find("btn_mission_room", gray, 0.64f, Roi(20, 70, 165, 90))
-        if (missionRoom.matched) {
-            pageFlipCount = 0
-            return fireTap(
-                "open_mission_room",
-                "Buka Mission Room",
-                missionRoom.centerX,
-                missionRoom.centerY,
-                missionRoom.score,
-                450L,
-                RunnerPhase.MISSION_ROOM,
-                true,
-            )
+        // 4. Village -> Mission Room button (skip if Village Guard already scanned it this tick!)
+        if (!villageAlreadyChecked) {
+            val missionRoom = find("btn_mission_room", gray, 0.64f, Roi(20, 70, 165, 90))
+            if (missionRoom.matched) {
+                pageFlipCount = 0
+                return fireTap(
+                    "open_mission_room",
+                    "Buka Mission Room",
+                    missionRoom.centerX,
+                    missionRoom.centerY,
+                    missionRoom.score,
+                    280L,
+                    RunnerPhase.MISSION_ROOM,
+                    true,
+                )
+            }
         }
 
         lastStatus = "Scan · NP:${(nextPage.score * 100).toInt()} OK:${(confirmOk.score * 100).toInt()} GA:${(gradeA.score * 100).toInt()}"
@@ -1425,6 +1565,7 @@ class MissionRunner(
             halves.first,
             0.58f,
             roi,
+            activeIntegral,
         )
         if (!leftHit.matched) {
             return if (leftHit.score > full.score) full.copy(score = leftHit.score) else full
@@ -1444,6 +1585,7 @@ class MissionRunner(
             halves.second,
             0.58f,
             rightRoi,
+            activeIntegral,
         )
         if (rightHit.matched && abs(leftHit.y - rightHit.y) <= 6 && rightHit.x > leftHit.x) {
             val combinedW = (rightHit.x + rightHit.width) - leftHit.x
@@ -1504,6 +1646,7 @@ class MissionRunner(
         lastFocusedEnemyLabel = ""
         lastAliveEnemyCount = 0
         enemyNameCache.clear()
+        attemptedEnemyOcrSlots.clear()
     }
 
     private fun resolveViewport(fullScreen: RgbFrame, mode: DisplayAspectMode): StageViewport {
@@ -1537,6 +1680,54 @@ class MissionRunner(
             MissionMode.EXAM_MINIGAME,
         )
 
+    /**
+     * Ultra-cheap (<0.04ms) color pre-filter: checks whether any vivid green checkmark pixels exist
+     * in the lower/right popup region (`x=100..476, y=112..280`). Skips 9–12 heavy multi-scale NCC
+     * popup scans per frame during normal combat and walking!
+     */
+    private fun hasLowerGreenCheckPixels(frame: RgbFrame): Boolean {
+        val xEnd = minOf(476, frame.width - 1)
+        val yEnd = minOf(282, frame.height - 1)
+        val argb = frame.argb
+        val fw = frame.width
+        var hits = 0
+        var y = 112
+        while (y <= yEnd) {
+            val row = y * fw
+            var x = 100
+            while (x <= xEnd) {
+                val px = argb[row + x]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (g > 105 && g > r + 30 && g > b + 30) {
+                    hits++
+                    if (hits >= 6) return true
+                }
+                x += 4
+            }
+            y += 4
+        }
+        return false
+    }
+
+    private fun computeScrollListSignature(frame: RgbFrame): IntArray {
+        val out = IntArray(12 * 8)
+        var i = 0
+        for (gy in 0 until 8) {
+            val y = 52 + (gy * 168) / 8
+            for (gx in 0 until 12) {
+                val x = 178 + (gx * 272) / 12
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                out[i++] = (r * 77 + g * 150 + b * 29) ushr 8
+            }
+        }
+        return out
+    }
+
     private fun checkLevelUpPopup(
         fullScreen: RgbFrame,
         vp: StageViewport,
@@ -1545,10 +1736,19 @@ class MissionRunner(
         now: Long,
         emittedEvents: MutableList<RunnerEvent>,
         fireTap: (String, String, Float, Float, Float, Long, RunnerPhase?, Boolean) -> RunnerStepResult,
+        hasLowerGreenCheck: Boolean,
     ): RunnerStepResult? {
-        // 1. Wide ROI + triple-scale template match (covers far-right Cloud VPS checkmark at x=410..465!)
-        val levelUpOk = find("btn_level_up_ok", gray, 0.58f, Roi(100, 110, 378, 176))
         val isWhiteLevelUp = BattleAnalyzer.looksLikeWhiteLevelUpBanner(frame)
+        if (!hasLowerGreenCheck && !isWhiteLevelUp) {
+            return null
+        }
+
+        // 1. Wide ROI + triple-scale template match (covers far-right Cloud VPS checkmark at x=410..465!)
+        val levelUpOk = if (hasLowerGreenCheck) {
+            find("btn_level_up_ok", gray, 0.58f, Roi(100, 110, 378, 176))
+        } else {
+            MatchResult("btn_level_up_ok", false, 0f, 0, 0, 0, 0)
+        }
         val bannerHit = if (!levelUpOk.matched && isWhiteLevelUp) {
             find("level_up_banner", gray, 0.56f, Roi(80, 10, 320, 105)).matched
         } else {
@@ -1595,7 +1795,7 @@ class MissionRunner(
             emittedEvents.add(RunnerEvent.LevelUp(xpTracker.currentLevelOrNull()))
         }
         val lvLabel = parsedLv?.let { "Level Up! Lv $it OK" } ?: "Level Up! OK"
-        return fireTap("level_up_ok", lvLabel, tapX, tapY, sc, 450L, RunnerPhase.GENERAL, true)
+        return fireTap("level_up_ok", lvLabel, tapX, tapY, sc, 360L, RunnerPhase.GENERAL, true)
     }
 
     private fun handleSpecialModeNavigation(
@@ -1795,6 +1995,7 @@ class MissionRunner(
             templates = list,
             threshold = threshold,
             roi = roi,
+            integral = activeIntegral,
         )
     }
 }

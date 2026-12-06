@@ -228,8 +228,9 @@ fun MainScreen(
                             },
                         )
                         val teamBadge = runtime.metrics.teamCount?.let { "👥 $it/${runtime.metrics.teamMax} · " } ?: ""
+                        val scanBadge = if (runtime.metrics.lastScanMs > 0) "⚡ ${runtime.metrics.lastScanMs}ms · " else ""
                         Text(
-                            text = "$teamBadge${runtime.metrics.viewportSummary}",
+                            text = "$scanBadge$teamBadge${runtime.metrics.viewportSummary}",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -842,8 +843,55 @@ fun MainScreen(
                 }
             }
 
-            // 6. Display & Battery Settings
-            SectionCard("6. Layar Game & Hemat Baterai") {
+            // 6. Display, Speed & Battery Settings
+            SectionCard("6. Kecepatan Scan, Layar & Baterai") {
+                Text(
+                    text = "Mode Kecepatan Scan & Next Move",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        Triple(18L, "⚡ Turbo", "18ms"),
+                        Triple(40L, "⚖ Normal", "40ms"),
+                        Triple(85L, "🔋 Hemat", "85ms"),
+                    ).forEach { (ms, label, sub) ->
+                        val active = when (ms) {
+                            18L -> cfg.loopIntervalMs <= 25L
+                            40L -> cfg.loopIntervalMs in 26L..60L
+                            else -> cfg.loopIntervalMs > 60L
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .background(
+                                    if (active) Color(0xFF10B981).copy(alpha = 0.24f) else Color(0xFF1E293B),
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .clickable { viewModel.setLoopIntervalMs(ms) }
+                                .padding(vertical = 8.dp, horizontal = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color(0xFF34D399) else Color.White,
+                            )
+                            Text(
+                                text = sub,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 DisplayAspectMode.entries.forEach { mode ->
                     val selected = cfg.aspectMode == mode
                     Row(

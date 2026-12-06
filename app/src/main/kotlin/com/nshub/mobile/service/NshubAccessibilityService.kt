@@ -34,13 +34,13 @@ class NshubAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun tap(x: Float, y: Float, durationMs: Long = 28L, jitterPx: Float = 1.5f): Boolean {
+    fun tap(x: Float, y: Float, durationMs: Long = 20L, jitterPx: Float = 1.2f): Boolean {
         val jx = if (jitterPx > 0f) (Random.nextFloat() * 2f - 1f) * jitterPx else 0f
         val jy = if (jitterPx > 0f) (Random.nextFloat() * 2f - 1f) * jitterPx else 0f
         val tx = (x + jx).coerceAtLeast(1f)
         val ty = (y + jy).coerceAtLeast(1f)
         val path = Path().apply { moveTo(tx, ty) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(20L, 100L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(16L, 100L))
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
     }

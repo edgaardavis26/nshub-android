@@ -25,9 +25,12 @@ import com.nshub.mobile.engine.SelfLearningBrain
 import com.nshub.mobile.engine.TapDispatcher
 import com.nshub.mobile.overlay.FloatingHudController
 import com.nshub.mobile.vision.AssetTemplateStore
+import com.nshub.mobile.vision.MissionOcrParser
 import com.nshub.mobile.vision.MlKitScreenTextOcr
 import com.nshub.mobile.vision.RgbFrame
+import com.nshub.mobile.vision.Roi
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -76,6 +79,13 @@ class BotForegroundService : Service() {
 
     private var lastStuckDiscordSentMs: Long = 0L
     private var lastReportedRunMilestone: Int = 0
+    private val asyncHudOcrBusy = AtomicBoolean(false)
+    private var lastHudPushAtMs: Long = 0L
+    private var lastPushedAction: String = ""
+    private var lastPushedRuns: Int = -1
+    private var lastPushedTurn: Int = -1
+    private var lastPushedRunning: Boolean = false
+    private var lastPushedDim: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -162,7 +172,27 @@ class BotForegroundService : Service() {
         val store = templateStore ?: AssetTemplateStore.loadFromAssets(this).also { templateStore = it }
         val ocr = ocrEngine ?: MlKitScreenTextOcr().also { ocrEngine = it }
         val br = brain ?: SelfLearningBrain(File(filesDir, "nshub_brain.json")).also { brain = it }
-        val r = runner ?: MissionRunner(store, ocr = ocr, brain = br).also { runner = it }
+        val r = runner ?: MissionRunner(
+            templates = store,
+            ocr = ocr,
+            brain = br,
+            asyncHudXpTrigger = { fullFrame, vp, cfgSnap ->
+                if (asyncHudOcrBusy.compareAndSet(false, true)) {
+                    scope.launch(Dispatchers.Default) {
+                        try {
+                            val lines = ocr.recognizeLines(fullFrame, vp, Roi(12, 0, 134, 48))
+                            val reading = MissionOcrParser.parseHudXpAndLevel(lines)
+                            if (reading != null) {
+                                runner?.applyAsyncHudXpReading(reading, cfgSnap)
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            asyncHudOcrBusy.set(false)
+                        }
+                    }
+                }
+            },
+        ).also { runner = it }
         r.resetSession()
 
         captureManager?.stop()
@@ -257,30 +287,48 @@ class BotForegroundService : Service() {
     private fun startWorkerLoop() {
         loopJob?.cancel()
         loopJob = scope.launch {
+            var orientationCheckCounter = 0
+            var lastProcessedFrameSeq = -1
+            var lastStepCompletedMs = 0L
+
             while (isActive) {
                 val cfg = BotConfig.load(this@BotForegroundService)
                 if (!isRunningBot) {
-                    delay(220L)
+                    delay(180L)
                     continue
                 }
                 val cap = captureManager
                 val r = runner
                 val acc = NshubAccessibilityService.instance
                 if (cap == null || r == null) {
-                    delay(250L)
+                    delay(200L)
                     continue
                 }
                 if (acc == null) {
                     val m = r.metrics(cfg).copy(lastAction = "Aktifkan Accessibility dulu!")
-                    pushState(m)
-                    delay(600L)
+                    pushState(m, force = true)
+                    delay(500L)
                     continue
                 }
 
+                val loopStartNs = System.nanoTime()
+                var postDelayOverrideMs: Long? = null
+
                 try {
-                    cap.ensureOrientationMatchesScreen()
+                    // DisplayListener already handles instant rotation; fallback-check only once every ~1s!
+                    if (orientationCheckCounter++ % 40 == 0) {
+                        cap.ensureOrientationMatchesScreen()
+                    }
+                    val curSeq = cap.capturedFrameCount()
+                    val nowMs = System.currentTimeMillis()
+                    if (curSeq == lastProcessedFrameSeq && (nowMs - lastStepCompletedMs) < 95L) {
+                        delay(8L)
+                        continue
+                    }
+
                     val frame = cap.getLatestFrame()
                     if (frame != null) {
+                        lastProcessedFrameSeq = curSeq
                         lastCapturedFrame = frame
                         val (physW, physH) = cap.physicalScreenSize()
                         val scaleX = if (frame.width > 0 && physW > 0) physW.toFloat() / frame.width.toFloat() else 1f
@@ -293,13 +341,21 @@ class BotForegroundService : Service() {
                             override fun pressBack(): Boolean = acc.pressBack()
                         }
                         val stepRes = r.step(frame, cfg, tapper, recovery)
+                        lastStepCompletedMs = System.currentTimeMillis()
                         val m = r.metrics(cfg)
                         handleRunnerEvents(stepRes.events, cfg, m, frame)
 
                         if (cfg.targetRuns > 0 && m.runsCompleted >= cfg.targetRuns) {
                             isRunningBot = false
+                            pushState(m, force = true)
+                        } else {
+                            pushState(m, force = stepRes.tapped || stepRes.events.isNotEmpty())
                         }
-                        pushState(m)
+
+                        // After focusing an enemy, allow 42ms so the 20ms gesture finishes & game updates target before casting!
+                        if (stepRes.tapped && stepRes.action.startsWith("target_enemy_")) {
+                            postDelayOverrideMs = 42L
+                        }
                     } else {
                         val (cw, ch) = cap.currentCaptureSize()
                         val err = cap.lastError
@@ -311,9 +367,12 @@ class BotForegroundService : Service() {
                         pushState(r.metrics(cfg).copy(lastAction = msg))
                     }
                 } catch (t: Throwable) {
-                    pushState(r.metrics(cfg).copy(lastAction = "Err: ${t.javaClass.simpleName}: ${t.message}"))
+                    pushState(r.metrics(cfg).copy(lastAction = "Err: ${t.javaClass.simpleName}: ${t.message}"), force = true)
                 }
-                delay(cfg.loopIntervalMs)
+
+                val elapsedMs = (System.nanoTime() - loopStartNs) / 1_000_000L
+                val waitMs = postDelayOverrideMs ?: (cfg.loopIntervalMs - elapsedMs).coerceAtLeast(6L)
+                delay(waitMs)
             }
         }
     }
@@ -490,9 +549,26 @@ class BotForegroundService : Service() {
         }
     }
 
-    private fun pushState(overrideMetrics: RunnerMetrics? = null) {
+    private fun pushState(overrideMetrics: RunnerMetrics? = null, force: Boolean = false) {
         val cfg = BotConfig.load(this)
         val m = overrideMetrics ?: runner?.metrics(cfg) ?: RunnerMetrics()
+        val now = System.currentTimeMillis()
+        val changed = force ||
+            m.lastAction != lastPushedAction ||
+            m.runsCompleted != lastPushedRuns ||
+            m.turnNumber != lastPushedTurn ||
+            isRunningBot != lastPushedRunning ||
+            dimEnabled != lastPushedDim
+        if (!changed && (now - lastHudPushAtMs) < 220L) {
+            return
+        }
+        lastHudPushAtMs = now
+        lastPushedAction = m.lastAction
+        lastPushedRuns = m.runsCompleted
+        lastPushedTurn = m.turnNumber
+        lastPushedRunning = isRunningBot
+        lastPushedDim = dimEnabled
+
         val st = BotRuntimeState(
             overlayActive = hudController != null,
             running = isRunningBot,
