@@ -236,11 +236,36 @@ class MissionRunnerAndroidScreenshotsTest {
         assertTrue(rSelect.tapped)
         assertTrue("Expected tap on Row 1 Y (got ${rSelect.tapCanonicalY})", (rSelect.tapCanonicalY ?: 0f) in 70f..105f)
 
-        // 2b. Target is NOT on Page 7/7 -> stops looping Next Page and clicks red Back button!
-        val ocrRunnerOther = MissionRunner(store, matcher, ocr = fakeOcr) { 70_000L }
+        // 2b. Target is NOT on Page 7/7 -> waits 1 render tick (never double-clicks Next!), then clicks Back!
+        var tBack = 70_000L
+        val ocrRunnerOther = MissionRunner(store, matcher, ocr = fakeOcr) { tBack }
+        val rWait = ocrRunnerOther.step(scrollFrame, cfg.copy(missionMode = MissionMode.SAVE_THE_TEMPLE), tapper)
+        assertEquals("wait_last_page_render", rWait.action)
+        assertFalse(rWait.tapped)
+        tBack += 150L
         val rBack = ocrRunnerOther.step(scrollFrame, cfg.copy(missionMode = MissionMode.SAVE_THE_TEMPLE), tapper)
         assertEquals("scroll_back_last_page", rBack.action)
         assertTrue(rBack.tapped)
+
+        // 2c. 2-step Auto-Select Character on real Android Character Select screenshots
+        val sampleDir = File(
+            "C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/android_samples",
+        )
+        val charUnselected = File(sampleDir, "WhatsApp Image 2026-12-06 at 12.32.51 PM (2).jpeg")
+        val charSelected = File(sampleDir, "WhatsApp Image 2026-12-06 at 12.32.51 PM (1).jpeg")
+        if (charUnselected.isFile && charSelected.isFile) {
+            val charOcr = ScreenTextOcr { _, _, _ -> listOf(OcrLine("Select Character", 90f, 20f, 210f, 42f)) }
+            var tChar = 80_000L
+            val charRunner = MissionRunner(store, matcher, ocr = charOcr) { tChar }
+            val cfgStretch = cfg.copy(aspectMode = DisplayAspectMode.FULL_STRETCH)
+            val rSlot = charRunner.step(loadImage(charUnselected), cfgStretch, tapper)
+            assertEquals("select_character_slot1", rSlot.action)
+            assertTrue(rSlot.tapped)
+            tChar += 700L
+            val rPlay = charRunner.step(loadImage(charSelected), cfgStretch, tapper)
+            assertEquals("play_character", rPlay.action)
+            assertTrue(rPlay.tapped)
+        }
 
         // 2c. Custom mission fuzzy OCR works for ANY mission title
         val customLines = listOf(OcrLine("Another TP Scroll", 232f, 128f, 355f, 144f))

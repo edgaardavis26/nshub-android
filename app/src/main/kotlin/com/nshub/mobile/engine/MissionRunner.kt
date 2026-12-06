@@ -76,7 +76,12 @@ class MissionRunner(
     private var phaseUpdatedAtMs: Long = 0L
     private var idleTicksInPhase: Int = 0
     private var pageFlipCount: Int = 0
+    private var lastPageSawCount: Int = 0
+    private var lastSeenPageCur: Int = 0
+    private var lastSeenPageTotal: Int = 0
+    private var lastPageFlipAtMs: Long = 0L
     private var missionCompletedCooldownUntilMs: Long = 0L
+    private var lastCharOcrAtMs: Long = 0L
 
     private var inBattle: Boolean = false
     private var lastBattleSightMs: Long = 0L
@@ -110,7 +115,12 @@ class MissionRunner(
         phaseUpdatedAtMs = 0L
         idleTicksInPhase = 0
         pageFlipCount = 0
+        lastPageSawCount = 0
+        lastSeenPageCur = 0
+        lastSeenPageTotal = 0
+        lastPageFlipAtMs = 0L
         missionCompletedCooldownUntilMs = 0L
+        lastCharOcrAtMs = 0L
         inBattle = false
         lastBattleSightMs = 0L
         lastAttackButtonSeenMs = 0L
@@ -208,6 +218,29 @@ class MissionRunner(
                 tapScreenY = sy,
                 score = score,
             )
+        }
+
+        // === INSTANT VILLAGE RE-ENTRY POST-MISSION (<2ms! No waiting for battle/victory scans when back in Village!) ===
+        if (now < missionCompletedCooldownUntilMs && config.missionMode != MissionMode.AUTO_BATTLE_ONLY) {
+            val quickMr = find("btn_mission_room", gray, 0.56f, Roi(20, 70, 165, 90))
+            if (quickMr.matched) {
+                clearBattleState()
+                missionCompletedCooldownUntilMs = 0L
+                lastStoryContinueMs = 0L
+                storyNudgeCount = 0
+                lastToxicGoSeenMs = 0L
+                pageFlipCount = 0
+                lastPageSawCount = 0
+                return fireTap(
+                    "open_mission_room",
+                    "Buka Mission Room",
+                    quickMr.centerX,
+                    quickMr.centerY,
+                    quickMr.score,
+                    400L,
+                    nextPhase = RunnerPhase.MISSION_ROOM,
+                )
+            }
         }
 
         // === ULTRA-FAST PATH A: MISSION ROOM PHASE ===
@@ -314,22 +347,24 @@ class MissionRunner(
             )
         }
 
-        // === VILLAGE GUARD: Check Mission Room BEFORE tooltip / dialog / NPC clicks (NEVER misclicks Academy!) ===
+        // === VILLAGE GUARD: Check Mission Room BEFORE tooltip / dialog / NPC clicks (snow/fade tolerant 0.56f!) ===
         if (config.missionMode != MissionMode.AUTO_BATTLE_ONLY) {
-            val missionRoomFast = find("btn_mission_room", gray, 0.64f, Roi(20, 70, 165, 90))
+            val missionRoomFast = find("btn_mission_room", gray, 0.56f, Roi(20, 70, 165, 90))
             if (missionRoomFast.matched) {
                 clearBattleState()
+                missionCompletedCooldownUntilMs = 0L
                 lastStoryContinueMs = 0L
                 storyNudgeCount = 0
                 lastToxicGoSeenMs = 0L
                 pageFlipCount = 0
+                lastPageSawCount = 0
                 return fireTap(
                     "open_mission_room",
                     "Buka Mission Room",
                     missionRoomFast.centerX,
                     missionRoomFast.centerY,
                     missionRoomFast.score,
-                    450L,
+                    400L,
                     nextPhase = RunnerPhase.MISSION_ROOM,
                 )
             }
@@ -443,10 +478,21 @@ class MissionRunner(
             }
         }
 
-        // 6. Character Select auto-play
-        val playChar = find("btn_play_character", gray, 0.66f, Roi(290, 185, 185, 100))
+        // 6. Auto-Select Character 2-Step (works even before Slot 1 is clicked & handles Android Roboto "Play"!)
+        val playChar = find("btn_play_character", gray, 0.60f, Roi(290, 185, 185, 100))
         if (playChar.matched) {
-            return fireTap("play_character", "Masuk Karakter", playChar.centerX, playChar.centerY, playChar.score, 600L)
+            return fireTap("play_character", "Masuk Karakter", playChar.centerX, playChar.centerY, playChar.score, 550L)
+        }
+        if ((now - lastCharOcrAtMs) >= 600L) {
+            lastCharOcrAtMs = now
+            val headerLines = ocr.recognizeLines(fullScreen, vp, Roi(60, 10, 210, 58))
+            if (MissionOcrParser.isSelectCharacterScreen(headerLines)) {
+                return if (hasGreenPlayButton(frame)) {
+                    fireTap("play_character", "Masuk Karakter (Play)", 375f, 236f, 0.98f, 550L)
+                } else {
+                    fireTap("select_character_slot1", "Pilih Slot Karakter 1", 225f, 100f, 0.98f, 550L)
+                }
+            }
         }
 
         // 7. Mission Success banner fallback (high threshold 0.72f so it NEVER false-fires on Village!)
@@ -494,10 +540,17 @@ class MissionRunner(
 
         if (nextPage.matched) {
             val ocrLines = ocr.recognizeLines(fullScreen, vp, Roi(160, 0, 315, 240))
+            val pageRatio = MissionOcrParser.parsePageRatio(ocrLines)
+            if (pageRatio != null) {
+                lastSeenPageCur = pageRatio.first
+                lastSeenPageTotal = pageRatio.second
+            }
+
             if (targetTitle.isNotBlank() && ocrLines.isNotEmpty()) {
                 val hitLine = MissionOcrParser.findMatchingMissionLine(ocrLines, targetTitle)
                 if (hitLine != null) {
                     pageFlipCount = 0
+                    lastPageSawCount = 0
                     return fireTap(
                         "select_mission_row",
                         "Pilih: ${hitLine.text.take(24)}",
@@ -510,11 +563,15 @@ class MissionRunner(
                 }
             }
 
+            // Skip slow template row scan on early pages when OCR already confirms we haven't reached target page yet
             val rowKey = config.missionMode.rowTemplate
-            if (rowKey != null) {
+            val earlySkip = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+                pageRatio != null && pageRatio.first <= pageRatio.second - 2)
+            if (rowKey != null && !earlySkip) {
                 val rowMatch = matchMissionRow(rowKey, gray)
                 if (rowMatch.matched) {
                     pageFlipCount = 0
+                    lastPageSawCount = 0
                     return fireTap(
                         "select_mission_row",
                         "Pilih Misi Target",
@@ -527,8 +584,16 @@ class MissionRunner(
                 }
             }
 
-            if (MissionOcrParser.isLastPage(ocrLines) || pageFlipCount >= 9) {
+            // NEVER click Next Page once OCR confirms we are already on the last page (e.g. 7/7 or "last page")!
+            if (MissionOcrParser.isLastPage(ocrLines)) {
+                lastPageSawCount++
+                // Give 1 extra render tick in case Page 7's mission title was still fading in
+                if (lastPageSawCount < 2) {
+                    lastStatus = "Baca halaman akhir (${lastSeenPageCur}/${lastSeenPageTotal})..."
+                    return RunnerStepResult("wait_last_page_render", lastStatus, tapped = false)
+                }
                 pageFlipCount = 0
+                lastPageSawCount = 0
                 return fireTap(
                     "scroll_back_last_page",
                     "Halaman Akhir · Kembali",
@@ -539,17 +604,44 @@ class MissionRunner(
                     RunnerPhase.MISSION_ROOM,
                 )
             }
+            lastPageSawCount = 0
+
+            if (pageFlipCount >= 9) {
+                pageFlipCount = 0
+                return fireTap(
+                    "scroll_back_last_page",
+                    "Reset Halaman Misi",
+                    247f,
+                    215f,
+                    1.0f,
+                    500L,
+                    RunnerPhase.MISSION_ROOM,
+                )
+            }
+
+            // Wait slightly longer (440ms) right after clicking from page (N-1) -> N so Page N renders
+            // cleanly and never triggers an extra click onto "This is the last page."!
+            val approachingLast = (lastSeenPageTotal >= 2 && lastSeenPageCur >= lastSeenPageTotal - 1) ||
+                (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON && pageFlipCount >= 5)
+            val flipGapMs = if (approachingLast) 440L else 260L
+            if (lastPageFlipAtMs > 0L && (now - lastPageFlipAtMs) < flipGapMs) {
+                lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
+                return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
+            }
 
             val r = fireTap(
                 "mission_next_page",
-                "Hal. Berikutnya (${pageFlipCount + 1})",
+                "Hal. Berikutnya (${if (lastSeenPageCur > 0) "$lastSeenPageCur/$lastSeenPageTotal" else "${pageFlipCount + 1}"})",
                 nextPage.centerX,
                 nextPage.centerY,
                 nextPage.score,
-                260L,
+                flipGapMs,
                 RunnerPhase.MISSION_ROOM,
             )
-            if (r.tapped) pageFlipCount++
+            if (r.tapped) {
+                pageFlipCount++
+                lastPageFlipAtMs = now
+            }
             return r
         }
 
@@ -631,6 +723,26 @@ class MissionRunner(
             return MatchResult(rowKey, true, combinedScore, leftHit.x, leftHit.y, combinedW, leftHit.height)
         }
         return full
+    }
+
+    private fun hasGreenPlayButton(frame: RgbFrame): Boolean {
+        val x0 = 345.coerceIn(0, frame.width - 1)
+        val x1 = 410.coerceIn(x0, frame.width - 1)
+        val y0 = 220.coerceIn(0, frame.height - 1)
+        val y1 = 255.coerceIn(y0, frame.height - 1)
+        var greenPx = 0
+        var total = 0
+        for (y in y0..y1 step 2) {
+            for (x in x0..x1 step 2) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (g > 100 && g > r + 25 && g > b + 25) greenPx++
+                total++
+            }
+        }
+        return total > 0 && (greenPx.toFloat() / total.toFloat()) >= 0.08f
     }
 
     private fun isGreenCheckButton(frame: RgbFrame, match: MatchResult): Boolean {

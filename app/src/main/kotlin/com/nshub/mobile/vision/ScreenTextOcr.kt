@@ -160,23 +160,40 @@ object MissionOcrParser {
     }
 
     /**
+     * Parses page ratio `cur/total` (e.g. `6/7` or `7/7`) from OCR lines.
+     */
+    fun parsePageRatio(lines: List<OcrLine>): Pair<Int, Int>? {
+        for (line in lines) {
+            val m = PAGE_RATIO.find(line.text) ?: continue
+            val cur = m.groupValues[1].toIntOrNull() ?: continue
+            val total = m.groupValues[2].toIntOrNull() ?: continue
+            if (cur in 1..30 && total in 2..30 && cur <= total) {
+                return cur to total
+            }
+        }
+        return null
+    }
+
+    /**
      * Returns true if OCR detected `"This is the last page."` OR page counter `X/X` (e.g. `7/7`).
      */
     fun isLastPage(lines: List<OcrLine>): Boolean {
         for (line in lines) {
             val norm = normalize(line.text)
             if (norm.contains("last page")) return true
-            val m = PAGE_RATIO.find(line.text)
-            if (m != null) {
-                val cur = m.groupValues[1].toIntOrNull()
-                val total = m.groupValues[2].toIntOrNull()
-                if (cur != null && total != null && total >= 2 && cur >= total) {
-                    return true
-                }
-            }
         }
-        return false
+        val ratio = parsePageRatio(lines)
+        return ratio != null && ratio.first >= ratio.second
     }
+
+    /**
+     * Returns true if OCR detected the Ninja Saga "Select Character" screen banner.
+     */
+    fun isSelectCharacterScreen(lines: List<OcrLine>): Boolean =
+        lines.any { line ->
+            val n = normalize(line.text)
+            n.contains("select character") || (n.contains("select") && n.contains("char"))
+        }
 
     private fun tokenSimilarity(a: String, b: String): Float {
         if (a == b) return 1f
