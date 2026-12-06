@@ -1,4 +1,4 @@
-# ⚡ NSHUB Mobile (`v1.4.0` — Turbo & Accuracy Edition)
+# ⚡ NSHUB Mobile (`v1.4.1` — Turbo & Accuracy Edition)
 
 Bot farming **Ninja Saga** mandiri di Android & Cloud VPS 24 jam — **tanpa PC, tanpa root, tanpa server eksternal**, langsung jalan di atas game lewat Floating HUD & Accessibility Auto-Tap.
 

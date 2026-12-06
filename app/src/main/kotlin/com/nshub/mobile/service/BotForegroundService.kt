@@ -180,7 +180,7 @@ class BotForegroundService : Service() {
                 if (asyncHudOcrBusy.compareAndSet(false, true)) {
                     scope.launch(Dispatchers.Default) {
                         try {
-                            val lines = ocr.recognizeLines(fullFrame, vp, Roi(12, 0, 134, 48))
+                            val lines = ocr.recognizeOutlinedTextLines(fullFrame, vp, Roi(12, 0, 134, 48))
                             val reading = MissionOcrParser.parseHudXpAndLevel(lines)
                             if (reading != null) {
                                 runner?.applyAsyncHudXpReading(reading, cfgSnap)

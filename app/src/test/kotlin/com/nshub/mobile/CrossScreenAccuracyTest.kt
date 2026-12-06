@@ -12,6 +12,7 @@ import com.nshub.mobile.vision.AssetTemplateStore
 import com.nshub.mobile.vision.MissionOcrParser
 import com.nshub.mobile.vision.NoOpScreenTextOcr
 import com.nshub.mobile.vision.OcrLine
+import com.nshub.mobile.vision.OutlinedTextPreprocessor
 import com.nshub.mobile.vision.RgbFrame
 import com.nshub.mobile.vision.ScreenTextOcr
 import com.nshub.mobile.vision.StageViewport
@@ -275,6 +276,59 @@ class CrossScreenAccuracyTest {
             assertEquals("Absent mission $absentMode on 7/7 must wait_last_page_render, NOT false-match!", "wait_last_page_render", res.action)
             assertFalse(res.tapped)
             assertTrue("Must emit ZERO events", res.events.isEmpty())
+        }
+    }
+
+    @Test
+    fun lv78LegendaryWeaponClicksRow1EvenWhenCloudVpsOcrOnlySeesLastPageBanner() {
+        // 1. Unique Reward XP fallback matches Row 1 even when title text is completely missed
+        val onlyXpLines = listOf(
+            OcrLine("This is the last page.", 200f, 8f, 380f, 28f),
+            OcrLine("XP 76840", 268f, 92f, 326f, 104f),
+        )
+        val xpHit = MissionOcrParser.findMatchingMissionLine(onlyXpLines, "The Legendary Weapon", expectedRewardXp = 76840)
+        assertNotNull("Expected unique XP 76840 fallback to locate Row 1", xpHit)
+        assertTrue("Expected tap Y right on Row 1 title bar (72..94), got ${xpHit!!.centerY}", xpHit.centerY in 72f..94f)
+
+        val scrollFile = File("C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1796542132046_eba0a3fd.jpg")
+        if (!scrollFile.isFile) return
+
+        val store = loadBundledTemplates()
+        val matcher = TemplateMatcher()
+        val scrollFrame = loadImage(scrollFile)
+
+        // 2. OutlinedTextPreprocessor turns white-outlined "The Legendary Weapon" into crisp black text on white,
+        // while keeping empty Row 2 light-grey parchment pure white (zero background noise!)
+        val vp53 = StageViewport.detectFromFrame(scrollFrame, DisplayAspectMode.AUTO_BLACKBAR_5_3)
+        val canon53 = vp53.extractCanonicalFrame(scrollFrame)
+        val row1Crop = canon53.cropAndResize(230, 74, 150, 18, 150, 18)
+        val row1Bin = OutlinedTextPreprocessor.convertWhiteOutlinedToBlackOnWhite(row1Crop.argb, row1Crop.width, row1Crop.height)
+        val row1BlackFrac = row1Bin.count { (it and 0xFF) == 0 }.toFloat() / row1Bin.size.toFloat()
+        assertTrue("Row 1 white-outlined title must yield crisp black text pixels (got $row1BlackFrac)", row1BlackFrac in 0.03f..0.45f)
+
+        val row2Crop = canon53.cropAndResize(230, 126, 150, 18, 150, 18)
+        val row2Bin = OutlinedTextPreprocessor.convertWhiteOutlinedToBlackOnWhite(row2Crop.argb, row2Crop.width, row2Crop.height)
+        val row2BlackFrac = row2Bin.count { (it and 0xFF) == 0 }.toFloat() / row2Bin.size.toFloat()
+        assertTrue("Empty Row 2 parchment must stay clean white (blackFrac=$row2BlackFrac)", row2BlackFrac < 0.02f)
+
+        // 3. Worst-case Cloud VPS OCR: ONLY reads "This is the last page." (misses BOTH title AND XP 76840!)
+        // In BOTH AUTO_BLACKBAR_5_3 and FULL_STRETCH, Lv 78 MUST click Row 1 immediately (NEVER back out!)
+        val onlyLastPageOcr = ScreenTextOcr { _, _, _ ->
+            listOf(OcrLine("This is the last page.", 200f, 8f, 380f, 28f))
+        }
+        for (mode in listOf(DisplayAspectMode.AUTO_BLACKBAR_5_3, DisplayAspectMode.FULL_STRETCH)) {
+            val runner = MissionRunner(store, matcher, ocr = onlyLastPageOcr) { 10_000L }
+            val vp = StageViewport.detectFromFrame(scrollFrame, mode)
+            assertTrue("Mode $mode must detect single Row 1 on Grade A 7/7", runner.hasSingleMissionRowOnLastPage(vp.extractCanonicalFrame(scrollFrame)))
+
+            val res = runner.step(
+                scrollFrame,
+                BotConfig(missionMode = MissionMode.THE_LEGENDARY_WEAPON, aspectMode = mode),
+                TapDispatcher { _, _ -> true },
+            )
+            assertEquals("Mode $mode Lv78 must click select_mission_row on 7/7 even if OCR only saw 'This is the last page.'!", "select_mission_row", res.action)
+            assertTrue(res.tapped)
+            assertTrue("Mode $mode tapCanonicalY=${res.tapCanonicalY} must land on Row 1 (74..96)", res.tapCanonicalY!! in 74f..96f)
         }
     }
 }

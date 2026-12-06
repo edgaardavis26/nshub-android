@@ -35,6 +35,17 @@ fun interface ScreenTextOcr {
         viewport: StageViewport,
         canonicalRoi: Roi,
     ): List<OcrLine>
+
+    /**
+     * Specialized OCR pass for Ninja Saga white-outlined text on colored bars (Mission Scroll titles,
+     * `7/7` page counters, and HUD XP `cur / max`), converting bright white pixels adjacent to dark
+     * outlines into crisp solid black text on pure white background before ML Kit recognition.
+     */
+    fun recognizeOutlinedTextLines(
+        fullScreen: RgbFrame,
+        viewport: StageViewport,
+        canonicalRoi: Roi,
+    ): List<OcrLine> = recognizeLines(fullScreen, viewport, canonicalRoi)
 }
 
 object NoOpScreenTextOcr : ScreenTextOcr {
@@ -43,6 +54,69 @@ object NoOpScreenTextOcr : ScreenTextOcr {
         viewport: StageViewport,
         canonicalRoi: Roi,
     ): List<OcrLine> = emptyList()
+}
+
+/**
+ * Pure-Kotlin pixel preprocessor ported from PC `bot/mission_ocr.py` (`preprocess_outlined_title_crop`).
+ * Turns Ninja Saga's white-outlined letters on brown/grey/green bars into crisp solid black text
+ * on a pure white background while leaving empty light-grey parchment pure white (zero background noise!).
+ */
+object OutlinedTextPreprocessor {
+    fun convertWhiteOutlinedToBlackOnWhite(
+        srcArgb: IntArray,
+        width: Int,
+        height: Int,
+    ): IntArray {
+        val total = width * height
+        val isWhite = BooleanArray(total)
+        val isDark = BooleanArray(total)
+        for (i in 0 until total) {
+            val px = srcArgb[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val mx = maxOf(r, maxOf(g, b))
+            val mn = minOf(r, minOf(g, b))
+            if (mx >= 176 && (mx - mn) <= 58) {
+                isWhite[i] = true
+            }
+            if (mx <= 105) {
+                isDark[i] = true
+            }
+        }
+
+        // Only turn a white pixel black if a dark black outline pixel sits within 3px (ignores empty grey parchment!)
+        val out = IntArray(total) { 0xFFFFFFFF.toInt() }
+        val radius = 3
+        for (y in 0 until height) {
+            val row = y * width
+            val y0 = (y - radius).coerceAtLeast(0)
+            val y1 = (y + radius).coerceAtMost(height - 1)
+            for (x in 0 until width) {
+                if (!isWhite[row + x]) continue
+                val x0 = (x - radius).coerceAtLeast(0)
+                val x1 = (x + radius).coerceAtMost(width - 1)
+                var nearOutline = false
+                var ny = y0
+                while (ny <= y1 && !nearOutline) {
+                    val nRow = ny * width
+                    var nx = x0
+                    while (nx <= x1) {
+                        if (isDark[nRow + nx]) {
+                            nearOutline = true
+                            break
+                        }
+                        nx++
+                    }
+                    ny++
+                }
+                if (nearOutline) {
+                    out[row + x] = 0xFF000000.toInt()
+                }
+            }
+        }
+        return out
+    }
 }
 
 /**
@@ -57,6 +131,25 @@ class MlKitScreenTextOcr : ScreenTextOcr {
         fullScreen: RgbFrame,
         viewport: StageViewport,
         canonicalRoi: Roi,
+    ): List<OcrLine> = runMlKit(fullScreen, viewport, canonicalRoi, preprocessWhiteOutlined = false)
+
+    override fun recognizeOutlinedTextLines(
+        fullScreen: RgbFrame,
+        viewport: StageViewport,
+        canonicalRoi: Roi,
+    ): List<OcrLine> {
+        val raw = runMlKit(fullScreen, viewport, canonicalRoi, preprocessWhiteOutlined = false)
+        val outlined = runMlKit(fullScreen, viewport, canonicalRoi, preprocessWhiteOutlined = true)
+        if (raw.isEmpty()) return outlined
+        if (outlined.isEmpty()) return raw
+        return raw + outlined
+    }
+
+    private fun runMlKit(
+        fullScreen: RgbFrame,
+        viewport: StageViewport,
+        canonicalRoi: Roi,
+        preprocessWhiteOutlined: Boolean,
     ): List<OcrLine> {
         val (sx0f, sy0f) = viewport.canonicalToScreen(canonicalRoi.x.toFloat(), canonicalRoi.y.toFloat())
         val (sx1f, sy1f) = viewport.canonicalToScreen(
@@ -72,12 +165,16 @@ class MlKitScreenTextOcr : ScreenTextOcr {
         for (y in 0 until ch) {
             System.arraycopy(fullScreen.argb, (sy0 + y) * fullScreen.width + sx0, pixels, y * cw, cw)
         }
-        val rawBmp = Bitmap.createBitmap(pixels, cw, ch, Bitmap.Config.ARGB_8888)
-        // Upscale tiny low-res crops (e.g. Cloud VPS 800x450 HUD digits or Mission titles) by 2x-3x
-        // so Google ML Kit gets crisp >=16px glyph height instead of blurry 6px text!
+        val basePixels = if (preprocessWhiteOutlined) {
+            OutlinedTextPreprocessor.convertWhiteOutlinedToBlackOnWhite(pixels, cw, ch)
+        } else {
+            pixels
+        }
+        val rawBmp = Bitmap.createBitmap(basePixels, cw, ch, Bitmap.Config.ARGB_8888)
+        // Always upscale <=600px crops by 2x-3x so 8px Cloud VPS font glyphs become crisp 18-24px for ML Kit!
         val scaleFactor = when {
-            ch < 75 || cw < 180 -> 3
-            ch < 160 || cw < 360 -> 2
+            ch < 85 || cw < 200 -> 3
+            ch < 420 || cw < 620 -> 2
             else -> 1
         }
         val bmp = if (scaleFactor > 1) {
@@ -89,7 +186,7 @@ class MlKitScreenTextOcr : ScreenTextOcr {
         }
         return try {
             val image = InputImage.fromBitmap(bmp, 0)
-            val result = Tasks.await(recognizer.process(image), 850L, TimeUnit.MILLISECONDS)
+            val result = Tasks.await(recognizer.process(image), 900L, TimeUnit.MILLISECONDS)
             val out = mutableListOf<OcrLine>()
             val scaleX = canonicalRoi.w.toFloat() / bmp.width.toFloat()
             val scaleY = canonicalRoi.h.toFloat() / bmp.height.toFloat()
@@ -179,7 +276,11 @@ object MissionOcrParser {
         .replace(SPACES, " ")
         .trim()
 
-    fun findMatchingMissionLine(lines: List<OcrLine>, targetTitle: String): OcrLine? {
+    fun findMatchingMissionLine(
+        lines: List<OcrLine>,
+        targetTitle: String,
+        expectedRewardXp: Int = 0,
+    ): OcrLine? {
         val normTarget = normalize(targetTitle)
         if (normTarget.length < 3) return null
         val targetTokens = normTarget.split(" ").filter { it.length >= 2 }
@@ -221,20 +322,47 @@ object MissionOcrParser {
                 val hit = lineTokens.any { lt ->
                     lt == kt ||
                         (kt.length >= 4 && lt.contains(kt)) ||
-                        (kt.length >= 4 && tokenSimilarity(lt, kt) >= 0.82f)
+                        (kt.length >= 4 && tokenSimilarity(lt, kt) >= 0.78f)
                 }
                 if (hit) matchedKeys++
             }
             val ratio = matchedKeys.toFloat() / keyTokens.size.toFloat()
             // Strict token consensus: 100% required for 1-2 key words (e.g. "Save Temple", "Rock Village"),
-            // >= 80% for 3+ key words (e.g. "The Legendary Weapon", "Fierce Cats Gone Wild")!
+            // >= 80% for 3+ key words (e.g. "Fierce Cats Gone Wild")!
             val minRatio = if (keyTokens.size <= 2) 1.0f else 0.80f
             if (ratio >= minRatio && ratio > bestScore) {
                 bestScore = ratio
                 bestLine = line
             }
         }
-        return bestLine
+        if (bestLine != null) return bestLine
+
+        // Secondary exact-reward fallback: every built-in Ninja Saga mission has a 100% unique XP reward
+        // (e.g. "XP 76840" right below "The Legendary Weapon", "XP 40290" below "Save the temple!").
+        // If blurry white-on-brown title text failed OCR, matching the crisp green XP reward clicks the exact row!
+        if (expectedRewardXp >= 5000) {
+            val xpStr = expectedRewardXp.toString()
+            for (line in lines) {
+                if (line.centerY < 68f || line.centerY > 212f) continue
+                if (line.left < 180f) continue
+                val digits = NON_DIGITS.replace(
+                    line.text.replace('O', '0').replace('o', '0').replace('S', '5').replace('I', '1').replace('l', '1'),
+                    "",
+                )
+                if (digits.contains(xpStr)) {
+                    // Tap cleanly on the brown mission title bar directly above the XP reward line
+                    val rowY = (line.centerY - 12f).coerceIn(72f, 196f)
+                    return OcrLine(
+                        text = "$targetTitle (XP $xpStr)",
+                        left = 235f,
+                        top = rowY - 8f,
+                        right = 385f,
+                        bottom = rowY + 8f,
+                    )
+                }
+            }
+        }
+        return null
     }
 
     /**

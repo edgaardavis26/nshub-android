@@ -104,10 +104,11 @@ class MissionRunner(
     private var lastScanLatencyMs: Int = 0
     private var activeIntegral: GrayIntegralImage? = null
 
-    // Mission Room page OCR cache (prevents redundant 400ms ML Kit OCR on unchanged scroll pages!)
+    // Mission Room page OCR cache & anti-double-flip guard (prevents Cloud VPS double-tap onto "This is the last page.")
     private var lastMissionPageSig: IntArray? = null
     private var lastMissionPageOcrAtMs: Long = 0L
     private var lastMissionPageOcrLines: List<OcrLine> = emptyList()
+    private var sigBeforePageFlip: IntArray? = null
 
     // Async HUD XP events queue (populated safely from background OCR coroutine)
     private val pendingAsyncEvents = ArrayDeque<RunnerEvent>()
@@ -226,6 +227,7 @@ class MissionRunner(
         lastMissionPageSig = null
         lastMissionPageOcrAtMs = 0L
         lastMissionPageOcrLines = emptyList()
+        sigBeforePageFlip = null
         synchronized(asyncEventLock) { pendingAsyncEvents.clear() }
         lastScanLatencyMs = 0
         lastProgressAtMs = 0L
@@ -1084,7 +1086,7 @@ class MissionRunner(
             asyncTrigger(fullScreen, vp, config)
             return
         }
-        val lines = ocr.recognizeLines(fullScreen, vp, Roi(12, 0, 134, 48))
+        val lines = ocr.recognizeOutlinedTextLines(fullScreen, vp, Roi(12, 0, 134, 48))
         val reading = MissionOcrParser.parseHudXpAndLevel(lines) ?: return
         val leveledUp = xpTracker.recordHudReading(reading, now)
         if (leveledUp) {
@@ -1316,9 +1318,25 @@ class MissionRunner(
         val targetTitle = config.effectiveTitleQuery()
 
         if (nextPage.matched) {
-            // OCR-PRIMARY Mission Scroll reading (cached by visual scroll signature -> 0ms on unchanged page!).
-            // Never let a loose grayscale template click a wrong Grade A mission that isn't on this page!
             val pageSig = computeScrollListSignature(frame)
+
+            // Anti-double-flip guard: after tapping Next Page on Cloud VPS, wait until scroll pixels actually change
+            // (up to 750ms) so we NEVER send a second Next click onto Page 7/7 ("This is the last page.")!
+            val beforeFlip = sigBeforePageFlip
+            if (beforeFlip != null) {
+                val moved = BattleAnalyzer.signatureDiff(beforeFlip, pageSig) >= 2.8f
+                if (moved) {
+                    sigBeforePageFlip = null
+                    lastMissionPageSig = null
+                } else if ((now - lastPageFlipAtMs) < 750L) {
+                    lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
+                    return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
+                } else {
+                    sigBeforePageFlip = null
+                }
+            }
+
+            // OCR-PRIMARY Mission Scroll reading with white-outlined-text preprocessing (cached by scroll signature!)
             val prevSig = lastMissionPageSig
             val ocrLines = if (prevSig != null &&
                 (now - lastMissionPageOcrAtMs) < 1200L &&
@@ -1326,7 +1344,7 @@ class MissionRunner(
             ) {
                 lastMissionPageOcrLines
             } else {
-                val fresh = ocr.recognizeLines(fullScreen, vp, Roi(165, 0, 310, 240))
+                val fresh = ocr.recognizeOutlinedTextLines(fullScreen, vp, Roi(165, 0, 310, 240))
                 lastMissionPageSig = pageSig
                 lastMissionPageOcrAtMs = now
                 lastMissionPageOcrLines = fresh
@@ -1340,11 +1358,16 @@ class MissionRunner(
             }
 
             if (targetTitle.isNotBlank() && ocrLines.isNotEmpty()) {
-                val hitLine = MissionOcrParser.findMatchingMissionLine(ocrLines, targetTitle)
+                val hitLine = MissionOcrParser.findMatchingMissionLine(
+                    lines = ocrLines,
+                    targetTitle = targetTitle,
+                    expectedRewardXp = config.missionMode.rewardXp,
+                )
                 if (hitLine != null) {
                     pageFlipCount = 0
                     lastPageSawCount = 0
                     lastMissionPageSig = null
+                    sigBeforePageFlip = null
                     return fireTap(
                         "select_mission_row",
                         "Pilih: ${hitLine.text.take(24)}",
@@ -1358,6 +1381,32 @@ class MissionRunner(
                 }
             }
 
+            // Bulletproof Last-Page Row-1 Guarantee for Lv 78 "The Legendary Weapon":
+            // On Grade A Page 7/7, "The Legendary Weapon" is the SOLE mission row (Row 1 brown bar, Row 2 empty parchment).
+            // Even if low-res Cloud VPS OCR missed both the title and XP 76840 and only saw "This is the last page." / "7/7",
+            // click Row 1 directly instead of backing out into an infinite loop!
+            val isOnLastPage = MissionOcrParser.isLastPage(ocrLines)
+            if (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+                (isOnLastPage || pageFlipCount >= 6) &&
+                hasSingleMissionRowOnLastPage(frame)
+            ) {
+                pageFlipCount = 0
+                lastPageSawCount = 0
+                lastMissionPageSig = null
+                sigBeforePageFlip = null
+                val row1X = (nextPage.centerX - 115f).coerceIn(265f, 345f)
+                return fireTap(
+                    "select_mission_row",
+                    "Pilih: The Legendary Weapon (Hal. Akhir)",
+                    row1X,
+                    85f,
+                    0.96f,
+                    260L,
+                    RunnerPhase.MISSION_ROOM,
+                    true,
+                )
+            }
+
             // High-confidence template fallback ONLY when OCR returned no lines at all (e.g. NoOp OCR in tests)
             val rowKey = config.missionMode.rowTemplate
             val earlySkip = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
@@ -1368,6 +1417,7 @@ class MissionRunner(
                     pageFlipCount = 0
                     lastPageSawCount = 0
                     lastMissionPageSig = null
+                    sigBeforePageFlip = null
                     return fireTap(
                         "select_mission_row",
                         "Pilih Misi Target",
@@ -1381,7 +1431,7 @@ class MissionRunner(
                 }
             }
 
-            if (MissionOcrParser.isLastPage(ocrLines)) {
+            if (isOnLastPage) {
                 lastPageSawCount++
                 if (lastPageSawCount < 2) {
                     lastStatus = "Baca halaman akhir ($lastSeenPageCur/$lastSeenPageTotal)..."
@@ -1390,6 +1440,7 @@ class MissionRunner(
                 pageFlipCount = 0
                 lastPageSawCount = 0
                 lastMissionPageSig = null
+                sigBeforePageFlip = null
                 return fireTap(
                     "scroll_back_last_page",
                     "Halaman Akhir · Kembali",
@@ -1406,6 +1457,7 @@ class MissionRunner(
             if (pageFlipCount >= 9) {
                 pageFlipCount = 0
                 lastMissionPageSig = null
+                sigBeforePageFlip = null
                 return fireTap(
                     "scroll_back_last_page",
                     "Reset Halaman Misi",
@@ -1420,7 +1472,7 @@ class MissionRunner(
 
             val approachingLast = (lastSeenPageTotal >= 2 && lastSeenPageCur >= lastSeenPageTotal - 1) ||
                 (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON && pageFlipCount >= 5)
-            val flipGapMs = if (approachingLast) 280L else 155L
+            val flipGapMs = if (approachingLast) 380L else 240L
             if (lastPageFlipAtMs > 0L && (now - lastPageFlipAtMs) < flipGapMs) {
                 lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
                 return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
@@ -1440,6 +1492,7 @@ class MissionRunner(
                 pageFlipCount++
                 lastPageFlipAtMs = now
                 lastMissionPageSig = null
+                sigBeforePageFlip = pageSig
             }
             return r
         }
@@ -1449,6 +1502,7 @@ class MissionRunner(
         if (gradeA.matched) {
             pageFlipCount = 0
             lastMissionPageSig = null
+            sigBeforePageFlip = null
             return when (config.effectiveGrade()) {
                 MissionGrade.GRADE_S -> fireTap("open_grade_s", "Buka Grade S", gradeA.centerX, gradeA.centerY - 47.5f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
                 MissionGrade.GRADE_A -> fireTap("open_grade_a", "Buka Grade A", gradeA.centerX, gradeA.centerY, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
@@ -1768,6 +1822,46 @@ class MissionRunner(
             }
         }
         return out
+    }
+
+    /**
+     * Checks the exact structural visual layout of Grade A's last page (`7/7`, "The Legendary Weapon"):
+     * - Row 1 (`x=235..385, y=74..90`) has the warm brown mission title strip
+     * - Row 2 (`x=235..385, y=124..144`) is empty light-grey parchment (no 2nd mission row!)
+     * Works identically in both Mobile Blackbar 5:3 and Desktop Full Stretch!
+     */
+    internal fun hasSingleMissionRowOnLastPage(frame: RgbFrame): Boolean {
+        var row1Brown = 0
+        var row1Total = 0
+        for (y in 74..90 step 2) {
+            for (x in 235..385 step 3) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (r in 85..185 && g in 75..170 && b in 60..155 && r >= b + 4) {
+                    row1Brown++
+                }
+                row1Total++
+            }
+        }
+        var row2LightGrey = 0
+        var row2Total = 0
+        for (y in 124..144 step 2) {
+            for (x in 235..385 step 3) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (r >= 172 && g >= 172 && b >= 172 && abs(r - b) <= 24) {
+                    row2LightGrey++
+                }
+                row2Total++
+            }
+        }
+        val r1Frac = if (row1Total > 0) row1Brown.toFloat() / row1Total.toFloat() else 0f
+        val r2Frac = if (row2Total > 0) row2LightGrey.toFloat() / row2Total.toFloat() else 0f
+        return r1Frac >= 0.35f && r2Frac >= 0.55f
     }
 
     private fun checkLevelUpPopup(
