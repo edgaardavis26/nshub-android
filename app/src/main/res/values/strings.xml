@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">NSHUB Mobile</string>
+    <string name="accessibility_service_label">NSHUB Mobile Auto-Tap</string>
+    <string name="accessibility_service_description">Mengizinkan NSHUB Mobile mengetuk tombol misi, jalan, dialog, dan jutsu Ninja Saga secara otomatis tanpa root.</string>
+</resources>
