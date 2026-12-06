@@ -331,4 +331,212 @@ class CrossScreenAccuracyTest {
             assertTrue("Mode $mode tapCanonicalY=${res.tapCanonicalY} must land on Row 1 (74..96)", res.tapCanonicalY!! in 74f..96f)
         }
     }
+
+    private fun drawSyntheticGreenCheckCircle(canvas: IntArray, cw: Int, ch: Int, cx: Int, cy: Int, radius: Int = 13) {
+        for (dy in -radius..radius) {
+            for (dx in -radius..radius) {
+                val x = cx + dx
+                val y = cy + dy
+                if (x !in 0 until cw || y !in 0 until ch) continue
+                val d2 = dx * dx + dy * dy
+                if (d2 <= radius * radius) {
+                    canvas[y * cw + x] = 0xFF148A18.toInt()
+                }
+            }
+        }
+        // Crisp white checkmark strokes inside the green circle
+        for (t in -5..0) {
+            val x = cx + t - 1
+            val y = cy + t + 4
+            for (oy in -1..1) for (ox in -1..1) {
+                if ((x + ox) in 0 until cw && (y + oy) in 0 until ch) {
+                    canvas[(y + oy) * cw + (x + ox)] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+        for (t in 0..7) {
+            val x = cx + t - 1
+            val y = cy - t + 4
+            for (oy in -1..1) for (ox in -1..1) {
+                if ((x + ox) in 0 until cw && (y + oy) in 0 until ch) {
+                    canvas[(y + oy) * cw + (x + ox)] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+    }
+
+    private fun drawSyntheticRedBackCircle(canvas: IntArray, cw: Int, ch: Int, cx: Int, cy: Int, radius: Int = 9) {
+        for (dy in -radius..radius) {
+            for (dx in -radius..radius) {
+                val x = cx + dx
+                val y = cy + dy
+                if (x !in 0 until cw || y !in 0 until ch) continue
+                if (dx * dx + dy * dy <= radius * radius) {
+                    canvas[y * cw + x] = 0xFFB81E28.toInt()
+                }
+            }
+        }
+        for (dx in -4..4) {
+            for (dy in -2..2) {
+                val x = cx + dx
+                val y = cy + dy
+                if (x in 0 until cw && y in 0 until ch && (dy == -2 || dy == 2 || dx == -4)) {
+                    canvas[y * cw + x] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun missionRoomAntiStuckRecoversBlurryConfirmGradeStackSpecialTabWrongGradeAndMissingNextArrow() {
+        val store = loadBundledTemplates()
+        val emptyStore = AssetTemplateStore.fromRawMap(emptyMap())
+        val matcher = TemplateMatcher()
+        val tapper = TapDispatcher { _, _ -> true }
+        val cfgLv78 = BotConfig(
+            missionMode = MissionMode.THE_LEGENDARY_WEAPON,
+            aspectMode = DisplayAspectMode.FULL_STRETCH,
+        )
+
+        // 1. Mission Confirm OK pure-color circle fallback when template misses on compressed Cloud VPS!
+        val confirmCanvas = IntArray(480 * 288) { 0xFF564231.toInt() }
+        drawSyntheticGreenCheckCircle(confirmCanvas, 480, 288, cx = 414, cy = 222, radius = 13)
+        val confirmFrame = RgbFrame(480, 288, confirmCanvas)
+        val confirmOcr = ScreenTextOcr { _, _, _ ->
+            listOf(
+                OcrLine("The Legendary Weapon", 220f, 88f, 365f, 102f),
+                OcrLine("Reward XP 76840", 220f, 145f, 340f, 160f),
+            )
+        }
+        val rConfirm = MissionRunner(emptyStore, matcher, ocr = confirmOcr) { 15_000L }
+        val resConfirm = rConfirm.step(confirmFrame, cfgLv78, tapper)
+        assertEquals("Blurry Mission Confirm modal must click mission_confirm_ok via green circle fallback!", "mission_confirm_ok", resConfirm.action)
+        assertTrue(resConfirm.tapped)
+        assertTrue("Expected tap near synthetic green circle X≈414, got ${resConfirm.tapCanonicalX}", resConfirm.tapCanonicalX!! in 400f..428f)
+        assertTrue("Expected tap near synthetic green circle Y≈222, got ${resConfirm.tapCanonicalY}", resConfirm.tapCanonicalY!! in 208f..236f)
+        assertFalse("Confirm OK MUST NOT emit LevelUp!", resConfirm.events.any { it is RunnerEvent.LevelUp })
+        assertEquals("Confirm OK MUST NOT count as completed run!", 0, rConfirm.metrics(cfgLv78).runsCompleted)
+
+        // 2. Accidental Special tab inside Mission Room -> OCR immediately taps 'Story' tab!
+        val specialCanvas = IntArray(480 * 288) { 0xFF8C7456.toInt() }
+        val specialFrame = RgbFrame(480, 288, specialCanvas)
+        val specialOcr = ScreenTextOcr { _, _, _ ->
+            listOf(
+                OcrLine("Story", 228f, 32f, 276f, 48f),
+                OcrLine("Special", 342f, 32f, 402f, 48f),
+                OcrLine("Daily Mission", 252f, 110f, 362f, 126f),
+            )
+        }
+        var tSpec = 20_000L
+        val rSpecial = MissionRunner(emptyStore, matcher, ocr = specialOcr) { tSpec }
+        rSpecial.step(specialFrame, cfgLv78, tapper) // initializes lastProgressAtMs
+        tSpec += 1_600L
+        val resStory = rSpecial.step(specialFrame, cfgLv78, tapper)
+        assertEquals("Accidental Special tab must click Story tab!", "switch_mission_story_tab", resStory.action)
+        assertTrue(resStory.tapped)
+        assertTrue("Expected tap on Story tab X≈252, got ${resStory.tapCanonicalX}", resStory.tapCanonicalX!! in 225f..280f)
+        assertTrue("Expected tap on Story tab Y≈40, got ${resStory.tapCanonicalY}", resStory.tapCanonicalY!! in 28f..54f)
+
+        // 3. OCR fallback for Grade A Mission when BOTH template & color stack fail!
+        val gradeOcr = ScreenTextOcr { _, _, _ ->
+            listOf(
+                OcrLine("Grade S Mission", 258f, 90f, 382f, 106f),
+                OcrLine("Grade A Mission", 258f, 136f, 382f, 152f),
+                OcrLine("Grade B Mission", 258f, 182f, 382f, 198f),
+            )
+        }
+        var tGrade = 30_000L
+        val rGradeOcr = MissionRunner(emptyStore, matcher, ocr = gradeOcr) { tGrade }
+        rGradeOcr.step(specialFrame, cfgLv78, tapper)
+        tGrade += 1_600L
+        val resGradeOcr = rGradeOcr.step(specialFrame, cfgLv78, tapper)
+        assertEquals("Blurry Mission Room list must open Grade A via OCR fallback!", "open_grade_a", resGradeOcr.action)
+        assertTrue(resGradeOcr.tapped)
+        assertTrue("Expected tap on Grade A Y≈144, got ${resGradeOcr.tapCanonicalY}", resGradeOcr.tapCanonicalY!! in 130f..158f)
+
+        // 4. Wrong-Grade Scroll Guard (accidentally opened Grade B green scroll while targeting Lv 78 Grade A!)
+        val wrongGradeCanvas = IntArray(480 * 288) { 0xFFD9D9D9.toInt() }
+        for (y in 240..274) {
+            for (x in 225..425) {
+                wrongGradeCanvas[y * 480 + x] = 0xFF14CC24.toInt() // vivid Grade B green bottom roller
+            }
+        }
+        drawSyntheticRedBackCircle(wrongGradeCanvas, 480, 288, cx = 248, cy = 218, radius = 9)
+        val nextArrowImg = loadImage(File("src/main/assets/templates/btn_mission_next_page.png"))
+        blitScaled(wrongGradeCanvas, 480, 288, nextArrowImg, 404, 210)
+        val wrongGradeFrame = RgbFrame(480, 288, wrongGradeCanvas)
+        val rWrong = MissionRunner(store, matcher, ocr = NoOpScreenTextOcr) { 40_000L }
+        val resWrong = rWrong.step(wrongGradeFrame, cfgLv78, tapper)
+        assertEquals("Wrong Grade B scroll while farming Grade A must exit immediately!", "exit_wrong_grade_scroll", resWrong.action)
+        assertTrue(resWrong.tapped)
+        assertTrue("Back button tap X≈248, got ${resWrong.tapCanonicalX}", resWrong.tapCanonicalX!! in 236f..262f)
+
+        // 5. Same-Page Stuck Detector: 2 consecutive Next flips with zero pixel change -> backs out cleanly!
+        val staticScrollCanvas = IntArray(480 * 288) { 0xFFD9D9D9.toInt() }
+        for (y in 240..274) {
+            for (x in 225..425) {
+                staticScrollCanvas[y * 480 + x] = 0xFF1474E8.toInt() // Grade A blue bottom roller
+            }
+        }
+        // Populate 2 brown rows so it's NOT mistaken for single-row Page 7/7
+        for (y in 75..90) for (x in 235..390) staticScrollCanvas[y * 480 + x] = 0xFF8B6D52.toInt()
+        for (y in 126..142) for (x in 235..390) staticScrollCanvas[y * 480 + x] = 0xFF8B6D52.toInt()
+        drawSyntheticRedBackCircle(staticScrollCanvas, 480, 288, cx = 248, cy = 218, radius = 9)
+        blitScaled(staticScrollCanvas, 480, 288, nextArrowImg, 404, 210)
+        val staticScrollFrame = RgbFrame(480, 288, staticScrollCanvas)
+
+        var tFlip = 50_000L
+        val rStuckFlip = MissionRunner(store, matcher, ocr = NoOpScreenTextOcr) { tFlip }
+        val cfgTemple = BotConfig(missionMode = MissionMode.SAVE_THE_TEMPLE, aspectMode = DisplayAspectMode.FULL_STRETCH)
+        assertEquals("mission_next_page", rStuckFlip.step(staticScrollFrame, cfgTemple, tapper).action)
+        tFlip += 900L // > 750ms without page pixels moving -> consecutiveNoMoveFlips = 1, tries once more
+        assertEquals("mission_next_page", rStuckFlip.step(staticScrollFrame, cfgTemple, tapper).action)
+        tFlip += 900L // > 750ms without moving again -> consecutiveNoMoveFlips = 2 -> backs out cleanly!
+        val resBack = rStuckFlip.step(staticScrollFrame, cfgTemple, tapper)
+        assertEquals("2 unchanged page flips must auto-exit via scroll_back_last_page!", "scroll_back_last_page", resBack.action)
+        assertTrue(resBack.tapped)
+
+        // 6. Real Android & simulated Cloud VPS (877x493 16:9) Mission Room screenshots with ZERO templates!
+        val sampleDir = File("C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/android_samples")
+        val roomFile = File(sampleDir, "WhatsApp Image 2026-12-06 at 12.32.51 PM.jpeg")
+        val villageFile = File(sampleDir, "WhatsApp Image 2026-12-06 at 12.32.50 PM.jpeg")
+        val battleFile = File(sampleDir, "WhatsApp Image 2026-12-06 at 12.34.04 PM.jpeg")
+        val scrollFile = File("C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/.user_uploaded/media_1796542132046_eba0a3fd.jpg")
+        if (roomFile.isFile && villageFile.isFile && battleFile.isFile && scrollFile.isFile) {
+            val roomOrig = loadImage(roomFile)
+            val roomVps = roomOrig.cropAndResize(0, 0, roomOrig.width, roomOrig.height, 877, 493)
+            val scrollOrig = loadImage(scrollFile)
+            val scrollVps = scrollOrig.cropAndResize(0, 0, scrollOrig.width, scrollOrig.height, 877, 493)
+
+            // Zero false positives on Village & Battle!
+            val helperRunner = MissionRunner(store, matcher) { 60_000L }
+            val villageCanon = StageViewport.detectFromFrame(loadImage(villageFile), DisplayAspectMode.AUTO_BLACKBAR_5_3).extractCanonicalFrame(loadImage(villageFile))
+            val battleCanon = StageViewport.detectFromFrame(loadImage(battleFile), DisplayAspectMode.AUTO_BLACKBAR_5_3).extractCanonicalFrame(loadImage(battleFile))
+            assertNull("Village must NOT match Mission Room grade stack!", helperRunner.detectMissionRoomGradeStack(villageCanon))
+            assertNull("Battle must NOT match Mission Room grade stack!", helperRunner.detectMissionRoomGradeStack(battleCanon))
+            assertFalse("Village must NOT trigger Mission Room visual guard!", helperRunner.isMissionRoomScreenVisual(villageCanon, villageCanon.toGrayscale()))
+            assertFalse("Battle must NOT trigger Mission Room visual guard!", helperRunner.isMissionRoomScreenVisual(battleCanon, battleCanon.toGrayscale()))
+
+            // Even with EMPTY templates AND NoOp OCR, Mission Room (phone + 877x493 VPS) opens Grade A cleanly!
+            for (frameToTest in listOf(roomOrig, roomVps)) {
+                for (mode in listOf(DisplayAspectMode.AUTO_BLACKBAR_5_3, DisplayAspectMode.FULL_STRETCH)) {
+                    val noTmplRunner = MissionRunner(emptyStore, matcher, ocr = NoOpScreenTextOcr) { 70_000L }
+                    val res = noTmplRunner.step(frameToTest, BotConfig(missionMode = MissionMode.THE_LEGENDARY_WEAPON, aspectMode = mode), tapper)
+                    assertEquals("Pure-color grade stack must open Grade A (${frameToTest.width}x${frameToTest.height}, $mode)!", "open_grade_a", res.action)
+                    assertTrue(res.tapped)
+                }
+            }
+
+            // Even with EMPTY templates (missed '>' arrow!) AND NoOp OCR, Grade A 7/7 (phone + 877x493 VPS) selects Row 1!
+            for (frameToTest in listOf(scrollOrig, scrollVps)) {
+                for (mode in listOf(DisplayAspectMode.AUTO_BLACKBAR_5_3, DisplayAspectMode.FULL_STRETCH)) {
+                    val noTmplRunner = MissionRunner(emptyStore, matcher, ocr = NoOpScreenTextOcr) { 80_000L }
+                    val res = noTmplRunner.step(frameToTest, BotConfig(missionMode = MissionMode.THE_LEGENDARY_WEAPON, aspectMode = mode), tapper)
+                    assertEquals("Lv78 on Grade A 7/7 must select Row 1 even when '>' template AND OCR both fail (${frameToTest.width}x${frameToTest.height}, $mode)!", "select_mission_row", res.action)
+                    assertTrue(res.tapped)
+                    assertTrue("Row 1 tap Y must be 74..96, got ${res.tapCanonicalY}", res.tapCanonicalY!! in 74f..96f)
+                }
+            }
+        }
+    }
 }

@@ -55,6 +55,9 @@ class AssetTemplateStore(
         )
 
         private val TRIPLE_SCALE_POPUPS = setOf(
+            "btn_mission_room",
+            "btn_grade_a_mission",
+            "btn_mission_next_page",
             "btn_level_up_ok",
             "btn_mission_success_ok",
             "btn_mission_victory_ok",

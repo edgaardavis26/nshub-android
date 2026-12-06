@@ -109,6 +109,9 @@ class MissionRunner(
     private var lastMissionPageOcrAtMs: Long = 0L
     private var lastMissionPageOcrLines: List<OcrLine> = emptyList()
     private var sigBeforePageFlip: IntArray? = null
+    private var lastMissionRoomFallbackOcrAtMs: Long = 0L
+    private var consecutiveNoMoveFlips: Int = 0
+    private var lastMissionRowTapAtMs: Long = 0L
 
     // Async HUD XP events queue (populated safely from background OCR coroutine)
     private val pendingAsyncEvents = ArrayDeque<RunnerEvent>()
@@ -228,6 +231,9 @@ class MissionRunner(
         lastMissionPageOcrAtMs = 0L
         lastMissionPageOcrLines = emptyList()
         sigBeforePageFlip = null
+        lastMissionRoomFallbackOcrAtMs = 0L
+        consecutiveNoMoveFlips = 0
+        lastMissionRowTapAtMs = 0L
         synchronized(asyncEventLock) { pendingAsyncEvents.clear() }
         lastScanLatencyMs = 0
         lastProgressAtMs = 0L
@@ -1178,7 +1184,8 @@ class MissionRunner(
         }
 
         // Blocking Village Daily / Gift / Spin / Announcement modal auto-claim & close
-        if (idleSinceProgressMs >= 3800L && phase == RunnerPhase.GENERAL) {
+        // Strictly guarded against Mission Room screens so Watchdog NEVER misclicks Grade B or closes Mission Room's red X!
+        if (idleSinceProgressMs >= 3800L && phase == RunnerPhase.GENERAL && !isMissionRoomScreenVisual(frame, gray)) {
             if (config.autoClaimVillagePopups) {
                 val claimAct = VillagePopupHandler.detectClaimOrSpinPill(frame)
                 if (claimAct != null) {
@@ -1288,235 +1295,152 @@ class MissionRunner(
         hasLowerGreenCheck: Boolean,
         villageAlreadyChecked: Boolean,
     ): RunnerStepResult? {
-        // 1. Confirm OK modal (accept & start mission) — gated by 0.04ms green-pixel check!
+        val targetTitle = config.effectiveTitleQuery()
+
+        // 1. Confirm OK modal (accept & start mission) — gated by fast green-pixel pre-filter!
         val confirmOk = if (hasLowerGreenCheck) {
             find("btn_mission_confirm_ok", gray, 0.58f, Roi(110, 120, 368, 165))
         } else {
             MatchResult("btn_mission_confirm_ok", false, 0f, 0, 0, 0, 0)
         }
         if (confirmOk.matched && isGreenCheckButton(frame, confirmOk)) {
-            runStartedAtMs = now
-            pageFlipCount = 0
-            lastMissionPageSig = null
-            battleNumber = 0
-            turnNumber = 0
-            clearBattleState()
-            return fireTap(
-                "mission_confirm_ok",
-                "Mulai Misi!",
-                confirmOk.centerX,
-                confirmOk.centerY,
-                confirmOk.score,
-                260L,
-                RunnerPhase.GENERAL,
-                true,
-            )
+            return fireMissionConfirmTap(confirmOk.centerX, confirmOk.centerY, confirmOk.score, now, fireTap)
         }
 
-        // 2. Open Mission Scroll (Next Page arrow visible)
-        val nextPage = find("btn_mission_next_page", gray, 0.58f, Roi(210, 170, 268, 115))
-        val targetTitle = config.effectiveTitleQuery()
+        // 2. Fast multi-scale checks for Open Scroll (Next Page arrow) & Grade S/A/B/C scroll list
+        val nextPage = find("btn_mission_next_page", gray, 0.56f, Roi(210, 170, 268, 115))
+        val gradeA = find("btn_grade_a_mission", gray, 0.60f, Roi(185, 82, 280, 106))
+        val gradeAValid = gradeA.matched && (gradeA.score >= 0.64f || hasBlueScrollPixels(frame, gradeA))
 
-        if (nextPage.matched) {
-            val pageSig = computeScrollListSignature(frame)
-
-            // Anti-double-flip guard: after tapping Next Page on Cloud VPS, wait until scroll pixels actually change
-            // (up to 750ms) so we NEVER send a second Next click onto Page 7/7 ("This is the last page.")!
-            val beforeFlip = sigBeforePageFlip
-            if (beforeFlip != null) {
-                val moved = BattleAnalyzer.signatureDiff(beforeFlip, pageSig) >= 2.8f
-                if (moved) {
-                    sigBeforePageFlip = null
-                    lastMissionPageSig = null
-                } else if ((now - lastPageFlipAtMs) < 750L) {
-                    lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
-                    return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
+        // 2b. Pure-color Mission Confirm OK fallback for compressed/blurry Cloud VPS screens where template misses!
+        // Strictly guarded so it NEVER fires on Level Up!, Battle Victory, Mission Success, or non-confirm screens.
+        if (!confirmOk.matched &&
+            hasLowerGreenCheck &&
+            !nextPage.matched &&
+            !gradeAValid &&
+            !BattleAnalyzer.looksLikeWhiteLevelUpBanner(frame)
+        ) {
+            val confirmCircle = BattleAnalyzer.detectGreenCheckCircle(frame, 120, 130, 474, 272)
+            if (confirmCircle != null) {
+                val recentRowSelect = phase == RunnerPhase.MISSION_ROOM &&
+                    lastMissionRowTapAtMs > 0L &&
+                    (now - lastMissionRowTapAtMs) < 10_000L
+                val ocrConfirmed = if (!recentRowSelect && (now - lastMissionRoomFallbackOcrAtMs) >= 850L) {
+                    lastMissionRoomFallbackOcrAtMs = now
+                    val modalLines = ocr.recognizeLines(fullScreen, vp, Roi(165, 22, 305, 195))
+                    MissionOcrParser.looksLikeMissionConfirmModal(modalLines, targetTitle)
                 } else {
-                    sigBeforePageFlip = null
+                    false
+                }
+                if (recentRowSelect || ocrConfirmed) {
+                    return fireMissionConfirmTap(confirmCircle.first, confirmCircle.second, 0.95f, now, fireTap)
                 }
             }
+        }
 
-            // OCR-PRIMARY Mission Scroll reading with white-outlined-text preprocessing (cached by scroll signature!)
-            val prevSig = lastMissionPageSig
-            val ocrLines = if (prevSig != null &&
-                (now - lastMissionPageOcrAtMs) < 1200L &&
-                BattleAnalyzer.signatureDiff(prevSig, pageSig) < 2.2f
-            ) {
-                lastMissionPageOcrLines
-            } else {
-                val fresh = ocr.recognizeOutlinedTextLines(fullScreen, vp, Roi(165, 0, 310, 240))
-                lastMissionPageSig = pageSig
-                lastMissionPageOcrAtMs = now
-                lastMissionPageOcrLines = fresh
-                fresh
-            }
-
-            val pageRatio = MissionOcrParser.parsePageRatio(ocrLines)
-            if (pageRatio != null) {
-                lastSeenPageCur = pageRatio.first
-                lastSeenPageTotal = pageRatio.second
-            }
-
-            if (targetTitle.isNotBlank() && ocrLines.isNotEmpty()) {
-                val hitLine = MissionOcrParser.findMatchingMissionLine(
-                    lines = ocrLines,
-                    targetTitle = targetTitle,
-                    expectedRewardXp = config.missionMode.rewardXp,
-                )
-                if (hitLine != null) {
-                    pageFlipCount = 0
-                    lastPageSawCount = 0
-                    lastMissionPageSig = null
-                    sigBeforePageFlip = null
-                    return fireTap(
-                        "select_mission_row",
-                        "Pilih: ${hitLine.text.take(24)}",
-                        hitLine.centerX.coerceIn(220f, 430f),
-                        hitLine.centerY.coerceIn(60f, 200f),
-                        0.99f,
-                        260L,
-                        RunnerPhase.MISSION_ROOM,
-                        true,
-                    )
-                }
-            }
-
-            // Bulletproof Last-Page Row-1 Guarantee for Lv 78 "The Legendary Weapon":
-            // On Grade A Page 7/7, "The Legendary Weapon" is the SOLE mission row (Row 1 brown bar, Row 2 empty parchment).
-            // Even if low-res Cloud VPS OCR missed both the title and XP 76840 and only saw "This is the last page." / "7/7",
-            // click Row 1 directly instead of backing out into an infinite loop!
-            val isOnLastPage = MissionOcrParser.isLastPage(ocrLines)
-            if (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
-                (isOnLastPage || pageFlipCount >= 6) &&
-                hasSingleMissionRowOnLastPage(frame)
-            ) {
-                pageFlipCount = 0
-                lastPageSawCount = 0
-                lastMissionPageSig = null
-                sigBeforePageFlip = null
-                val row1X = (nextPage.centerX - 115f).coerceIn(265f, 345f)
-                return fireTap(
-                    "select_mission_row",
-                    "Pilih: The Legendary Weapon (Hal. Akhir)",
-                    row1X,
-                    85f,
-                    0.96f,
-                    260L,
-                    RunnerPhase.MISSION_ROOM,
-                    true,
-                )
-            }
-
-            // High-confidence template fallback ONLY when OCR returned no lines at all (e.g. NoOp OCR in tests)
-            val rowKey = config.missionMode.rowTemplate
-            val earlySkip = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
-                pageRatio != null && pageRatio.first <= pageRatio.second - 2)
-            if (rowKey != null && ocrLines.isEmpty() && !earlySkip) {
-                val rowMatch = matchMissionRow(rowKey, gray)
-                if (rowMatch.matched) {
-                    pageFlipCount = 0
-                    lastPageSawCount = 0
-                    lastMissionPageSig = null
-                    sigBeforePageFlip = null
-                    return fireTap(
-                        "select_mission_row",
-                        "Pilih Misi Target",
-                        rowMatch.centerX,
-                        rowMatch.centerY,
-                        rowMatch.score,
-                        260L,
-                        RunnerPhase.MISSION_ROOM,
-                        true,
-                    )
-                }
-            }
-
-            if (isOnLastPage) {
-                lastPageSawCount++
-                if (lastPageSawCount < 2) {
-                    lastStatus = "Baca halaman akhir ($lastSeenPageCur/$lastSeenPageTotal)..."
-                    return RunnerStepResult("wait_last_page_render", lastStatus, tapped = false)
-                }
-                pageFlipCount = 0
-                lastPageSawCount = 0
-                lastMissionPageSig = null
-                sigBeforePageFlip = null
-                return fireTap(
-                    "scroll_back_last_page",
-                    "Halaman Akhir · Kembali",
-                    247f,
-                    215f,
-                    1.0f,
-                    360L,
-                    RunnerPhase.MISSION_ROOM,
-                    true,
-                )
-            }
-            lastPageSawCount = 0
-
-            if (pageFlipCount >= 9) {
-                pageFlipCount = 0
-                lastMissionPageSig = null
-                sigBeforePageFlip = null
-                return fireTap(
-                    "scroll_back_last_page",
-                    "Reset Halaman Misi",
-                    247f,
-                    215f,
-                    1.0f,
-                    360L,
-                    RunnerPhase.MISSION_ROOM,
-                    true,
-                )
-            }
-
-            val approachingLast = (lastSeenPageTotal >= 2 && lastSeenPageCur >= lastSeenPageTotal - 1) ||
-                (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON && pageFlipCount >= 5)
-            val flipGapMs = if (approachingLast) 380L else 240L
-            if (lastPageFlipAtMs > 0L && (now - lastPageFlipAtMs) < flipGapMs) {
-                lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
-                return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
-            }
-
-            val r = fireTap(
-                "mission_next_page",
-                "Hal. Berikutnya (${if (lastSeenPageCur > 0) "$lastSeenPageCur/$lastSeenPageTotal" else "${pageFlipCount + 1}"})",
-                nextPage.centerX,
-                nextPage.centerY,
-                nextPage.score,
-                flipGapMs,
-                RunnerPhase.MISSION_ROOM,
-                true,
+        // 3. Open Mission Scroll (Next Page arrow visible)
+        if (nextPage.matched) {
+            return handleOpenMissionScroll(
+                fullScreen = fullScreen,
+                vp = vp,
+                frame = frame,
+                gray = gray,
+                config = config,
+                now = now,
+                fireTap = fireTap,
+                nextArrowX = nextPage.centerX,
+                nextArrowY = nextPage.centerY,
+                nextArrowScore = nextPage.score,
+                preReadOcrLines = null,
             )
-            if (r.tapped) {
-                pageFlipCount++
-                lastPageFlipAtMs = now
-                lastMissionPageSig = null
-                sigBeforePageFlip = pageSig
-            }
-            return r
         }
 
-        // 3. Grade S/A/B/C Scroll selection in Mission Room
-        val gradeA = find("btn_grade_a_mission", gray, 0.64f, Roi(195, 90, 260, 90))
-        if (gradeA.matched) {
-            pageFlipCount = 0
-            lastMissionPageSig = null
-            sigBeforePageFlip = null
-            return when (config.effectiveGrade()) {
-                MissionGrade.GRADE_S -> fireTap("open_grade_s", "Buka Grade S", gradeA.centerX, gradeA.centerY - 47.5f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.GRADE_A -> fireTap("open_grade_a", "Buka Grade A", gradeA.centerX, gradeA.centerY, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.GRADE_B -> fireTap("open_grade_b", "Buka Grade B", gradeA.centerX, gradeA.centerY + 47.5f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.GRADE_C -> fireTap("open_grade_c", "Buka Grade C", gradeA.centerX, gradeA.centerY + 94f, gradeA.score, 260L, RunnerPhase.MISSION_ROOM, true)
-                MissionGrade.NONE -> null
+        // 4. Grade S/A/B/C Scroll selection in Mission Room (fast template match)
+        if (gradeAValid) {
+            return fireGradeSelectionTap(gradeA.centerX, gradeA.centerY, gradeA.score, config.effectiveGrade(), fireTap)
+        }
+
+        // 4b. Pure-color Grade S/A/B/C vertical scroll stack fallback (Royal Blue + Bright Green + Vivid Purple)
+        // Recovers immediately on blurry/stretched Cloud VPS screens even when BOTH template & OCR miss!
+        val gradeStack = detectMissionRoomGradeStack(frame)
+        if (gradeStack != null) {
+            return fireGradeSelectionTap(gradeStack.first, gradeStack.second, 0.94f, config.effectiveGrade(), fireTap)
+        }
+
+        // 5. Mission Room OCR + Open-Scroll Visual Fallback:
+        // Handles (a) accidental 'Special' tab -> tap 'Story', (b) blurry Grade S/A/B/C list via OCR,
+        // and (c) open Mission Scroll when tiny 'btn_mission_next_page' arrow template missed on Cloud VPS!
+        val visualOpenScroll = detectOpenScrollGrade(frame) != MissionGrade.NONE && detectRedScrollBackButton(frame) != null
+        val allowFallbackScan = visualOpenScroll ||
+            phase == RunnerPhase.MISSION_ROOM ||
+            (now - lastProgressAtMs) >= 1400L
+        if (allowFallbackScan && (visualOpenScroll || (now - lastMissionRoomFallbackOcrAtMs) >= 900L)) {
+            val fbLines = if ((now - lastMissionRoomFallbackOcrAtMs) >= 900L) {
+                lastMissionRoomFallbackOcrAtMs = now
+                ocr.recognizeLines(fullScreen, vp, Roi(175, 14, 300, 248))
+            } else {
+                emptyList()
+            }
+
+            // 5a. Accidental Special tab -> switch back to Story tab!
+            val storyTab = MissionOcrParser.findStoryTabToRecoverFromSpecial(fbLines)
+            if (storyTab != null) {
+                resetScrollTrackingState()
+                return fireTap(
+                    "switch_mission_story_tab",
+                    "Pindah ke Tab Story",
+                    storyTab.first,
+                    storyTab.second,
+                    0.96f,
+                    450L,
+                    RunnerPhase.MISSION_ROOM,
+                    true,
+                )
+            }
+
+            // 5b. Grade S/A/B/C list via OCR when template & color stack missed
+            val ocrGradeTarget = MissionOcrParser.findGradeScrollTapTarget(fbLines, config.effectiveGrade())
+            if (ocrGradeTarget != null) {
+                return fireGradeSelectionTap(
+                    ocrGradeTarget.first,
+                    ocrGradeTarget.second,
+                    0.95f,
+                    config.effectiveGrade(),
+                    fireTap,
+                    directTargetY = true,
+                )
+            }
+
+            // 5c. Open Mission Scroll detected via OCR or colored roller + Back button even though '>' template missed!
+            val ratioInfo = MissionOcrParser.findPageRatioLine(fbLines)
+            val ocrLooksLikeOpenScroll = visualOpenScroll ||
+                ratioInfo != null ||
+                MissionOcrParser.isLastPage(fbLines) ||
+                (targetTitle.isNotBlank() && MissionOcrParser.findMatchingMissionLine(fbLines, targetTitle, config.missionMode.rewardXp) != null)
+            if (ocrLooksLikeOpenScroll) {
+                val inferredNextX = ratioInfo?.third?.let { (it.right + 22f).coerceIn(362f, 430f) } ?: 408f
+                val inferredNextY = ratioInfo?.third?.centerY?.coerceIn(202f, 232f) ?: 218f
+                return handleOpenMissionScroll(
+                    fullScreen = fullScreen,
+                    vp = vp,
+                    frame = frame,
+                    gray = gray,
+                    config = config,
+                    now = now,
+                    fireTap = fireTap,
+                    nextArrowX = inferredNextX,
+                    nextArrowY = inferredNextY,
+                    nextArrowScore = 0.92f,
+                    preReadOcrLines = fbLines.ifEmpty { null },
+                )
             }
         }
 
-        // 4. Village -> Mission Room button (skip if Village Guard already scanned it this tick!)
+        // 6. Village -> Mission Room button (skip if Village Guard already scanned it this tick!)
         if (!villageAlreadyChecked) {
             val missionRoom = find("btn_mission_room", gray, 0.64f, Roi(28, 82, 135, 68))
             if (missionRoom.matched) {
-                pageFlipCount = 0
+                resetScrollTrackingState()
                 return fireTap(
                     "open_mission_room",
                     "Buka Mission Room",
@@ -1532,6 +1456,333 @@ class MissionRunner(
 
         lastStatus = "Scan · NP:${(nextPage.score * 100).toInt()} OK:${(confirmOk.score * 100).toInt()} GA:${(gradeA.score * 100).toInt()}"
         return null
+    }
+
+    private fun resetScrollTrackingState() {
+        pageFlipCount = 0
+        lastPageSawCount = 0
+        consecutiveNoMoveFlips = 0
+        lastMissionPageSig = null
+        sigBeforePageFlip = null
+    }
+
+    private fun fireMissionConfirmTap(
+        cx: Float,
+        cy: Float,
+        score: Float,
+        now: Long,
+        fireTap: (String, String, Float, Float, Float, Long, RunnerPhase?, Boolean) -> RunnerStepResult,
+    ): RunnerStepResult {
+        runStartedAtMs = now
+        resetScrollTrackingState()
+        lastMissionRowTapAtMs = 0L
+        battleNumber = 0
+        turnNumber = 0
+        clearBattleState()
+        return fireTap(
+            "mission_confirm_ok",
+            "Mulai Misi!",
+            cx,
+            cy,
+            score,
+            260L,
+            RunnerPhase.GENERAL,
+            true,
+        )
+    }
+
+    private fun fireGradeSelectionTap(
+        anchorX: Float,
+        anchorY: Float,
+        score: Float,
+        targetGrade: MissionGrade,
+        fireTap: (String, String, Float, Float, Float, Long, RunnerPhase?, Boolean) -> RunnerStepResult,
+        directTargetY: Boolean = false,
+    ): RunnerStepResult? {
+        resetScrollTrackingState()
+        lastMissionRowTapAtMs = 0L
+        return when (targetGrade) {
+            MissionGrade.GRADE_S -> fireTap(
+                "open_grade_s",
+                "Buka Grade S",
+                anchorX,
+                if (directTargetY) anchorY else anchorY - 47.5f,
+                score,
+                260L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+            MissionGrade.GRADE_A -> fireTap(
+                "open_grade_a",
+                "Buka Grade A",
+                anchorX,
+                anchorY,
+                score,
+                260L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+            MissionGrade.GRADE_B -> fireTap(
+                "open_grade_b",
+                "Buka Grade B",
+                anchorX,
+                if (directTargetY) anchorY else anchorY + 47.5f,
+                score,
+                260L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+            MissionGrade.GRADE_C -> fireTap(
+                "open_grade_c",
+                "Buka Grade C",
+                anchorX,
+                if (directTargetY) anchorY else anchorY + 94f,
+                score,
+                260L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+            MissionGrade.NONE -> null
+        }
+    }
+
+    private fun handleOpenMissionScroll(
+        fullScreen: RgbFrame,
+        vp: StageViewport,
+        frame: RgbFrame,
+        gray: FloatArray,
+        config: BotConfig,
+        now: Long,
+        fireTap: (String, String, Float, Float, Float, Long, RunnerPhase?, Boolean) -> RunnerStepResult,
+        nextArrowX: Float,
+        nextArrowY: Float,
+        nextArrowScore: Float,
+        preReadOcrLines: List<OcrLine>?,
+    ): RunnerStepResult {
+        val targetTitle = config.effectiveTitleQuery()
+        val targetGrade = config.effectiveGrade()
+        val colorGrade = detectOpenScrollGrade(frame)
+
+        // Wrong-Grade Scroll Guard (e.g., accidentally opened Grade B/C while targeting Grade A):
+        // Immediately back out instead of flipping 7 pages in the wrong scroll!
+        if (targetGrade in setOf(MissionGrade.GRADE_A, MissionGrade.GRADE_B, MissionGrade.GRADE_C) &&
+            colorGrade != MissionGrade.NONE &&
+            colorGrade != targetGrade
+        ) {
+            resetScrollTrackingState()
+            val (bx, by) = detectRedScrollBackButton(frame) ?: (247f to 218f)
+            return fireTap(
+                "exit_wrong_grade_scroll",
+                "Salah Grade · Kembali",
+                bx,
+                by,
+                0.98f,
+                360L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+        }
+
+        val pageSig = computeScrollListSignature(frame)
+
+        // Anti-double-flip guard + Same-Page Stuck detector:
+        // After tapping Next Page on Cloud VPS, wait until scroll pixels actually change (up to 750ms).
+        // If two flips in a row leave pixels unchanged, we know we reached the last page even if OCR missed '7/7'!
+        val beforeFlip = sigBeforePageFlip
+        if (beforeFlip != null) {
+            val moved = BattleAnalyzer.signatureDiff(beforeFlip, pageSig) >= 2.8f
+            if (moved) {
+                sigBeforePageFlip = null
+                consecutiveNoMoveFlips = 0
+                lastMissionPageSig = null
+            } else if ((now - lastPageFlipAtMs) < 750L) {
+                lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
+                return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
+            } else {
+                sigBeforePageFlip = null
+                consecutiveNoMoveFlips++
+                lastMissionPageSig = null
+            }
+        }
+
+        // OCR-PRIMARY Mission Scroll reading with white-outlined-text preprocessing (cached by scroll signature!)
+        val prevSig = lastMissionPageSig
+        val ocrLines = if (prevSig != null &&
+            (now - lastMissionPageOcrAtMs) < 1200L &&
+            BattleAnalyzer.signatureDiff(prevSig, pageSig) < 2.2f
+        ) {
+            lastMissionPageOcrLines
+        } else {
+            val fresh = ocr.recognizeOutlinedTextLines(fullScreen, vp, Roi(165, 0, 310, 240))
+            val combined = if (fresh.isEmpty() && !preReadOcrLines.isNullOrEmpty()) preReadOcrLines else fresh
+            lastMissionPageSig = pageSig
+            lastMissionPageOcrAtMs = now
+            lastMissionPageOcrLines = combined
+            combined
+        }
+
+        // Secondary OCR Wrong-Grade Guard (also catches Grade S silver scroll vs Grade A!)
+        val ocrGrade = MissionOcrParser.detectOpenScrollGradeFromOcr(ocrLines)
+        if (colorGrade == MissionGrade.NONE &&
+            ocrGrade != MissionGrade.NONE &&
+            targetGrade in setOf(MissionGrade.GRADE_S, MissionGrade.GRADE_A, MissionGrade.GRADE_B, MissionGrade.GRADE_C) &&
+            ocrGrade != targetGrade
+        ) {
+            resetScrollTrackingState()
+            val (bx, by) = detectRedScrollBackButton(frame) ?: (247f to 218f)
+            return fireTap(
+                "exit_wrong_grade_scroll",
+                "Salah Grade · Kembali",
+                bx,
+                by,
+                0.98f,
+                360L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+        }
+
+        val pageRatio = MissionOcrParser.parsePageRatio(ocrLines)
+        if (pageRatio != null) {
+            lastSeenPageCur = pageRatio.first
+            lastSeenPageTotal = pageRatio.second
+        }
+
+        if (targetTitle.isNotBlank() && ocrLines.isNotEmpty()) {
+            val hitLine = MissionOcrParser.findMatchingMissionLine(
+                lines = ocrLines,
+                targetTitle = targetTitle,
+                expectedRewardXp = config.missionMode.rewardXp,
+            )
+            if (hitLine != null) {
+                lastPageSawCount = 0
+                lastMissionPageSig = null
+                sigBeforePageFlip = null
+                lastMissionRowTapAtMs = now
+                return fireTap(
+                    "select_mission_row",
+                    "Pilih: ${hitLine.text.take(24)}",
+                    hitLine.centerX.coerceIn(220f, 430f),
+                    hitLine.centerY.coerceIn(60f, 200f),
+                    0.99f,
+                    260L,
+                    RunnerPhase.MISSION_ROOM,
+                    true,
+                )
+            }
+        }
+
+        // Bulletproof Last-Page Row-1 Guarantee for Lv 78 "The Legendary Weapon":
+        // In Grade A, ONLY Page 7/7 has a single brown mission row (Row 1 brown bar, Row 2 empty parchment).
+        // Clicking Row 1 directly here works EVEN IF pageFlipCount == 0 (e.g. retried tap or resumed on 7/7)
+        // AND EVEN IF blurry Cloud VPS OCR missed title, XP 76840, "7/7", AND "This is the last page."!
+        val isOnLastPage = MissionOcrParser.isLastPage(ocrLines)
+        if (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+            (colorGrade == MissionGrade.GRADE_A || colorGrade == MissionGrade.NONE) &&
+            hasSingleMissionRowOnLastPage(frame)
+        ) {
+            lastPageSawCount = 0
+            lastMissionPageSig = null
+            sigBeforePageFlip = null
+            lastMissionRowTapAtMs = now
+            val row1X = (nextArrowX - 88f).coerceIn(272f, 340f)
+            return fireTap(
+                "select_mission_row",
+                "Pilih: The Legendary Weapon (Hal. Akhir)",
+                row1X,
+                85f,
+                0.96f,
+                260L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+        }
+
+        // High-confidence template fallback ONLY when OCR returned no lines at all (e.g. NoOp OCR in tests)
+        val rowKey = config.missionMode.rowTemplate
+        val earlySkip = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+            pageRatio != null && pageRatio.first <= pageRatio.second - 2)
+        if (rowKey != null && ocrLines.isEmpty() && !earlySkip) {
+            val rowMatch = matchMissionRow(rowKey, gray)
+            if (rowMatch.matched) {
+                lastPageSawCount = 0
+                lastMissionPageSig = null
+                sigBeforePageFlip = null
+                lastMissionRowTapAtMs = now
+                return fireTap(
+                    "select_mission_row",
+                    "Pilih Misi Target",
+                    rowMatch.centerX,
+                    rowMatch.centerY,
+                    rowMatch.score,
+                    260L,
+                    RunnerPhase.MISSION_ROOM,
+                    true,
+                )
+            }
+        }
+
+        if (isOnLastPage) {
+            lastPageSawCount++
+            if (lastPageSawCount < 2 && consecutiveNoMoveFlips < 2) {
+                lastStatus = "Baca halaman akhir ($lastSeenPageCur/$lastSeenPageTotal)..."
+                return RunnerStepResult("wait_last_page_render", lastStatus, tapped = false)
+            }
+            resetScrollTrackingState()
+            val (bx, by) = detectRedScrollBackButton(frame) ?: (247f to 218f)
+            return fireTap(
+                "scroll_back_last_page",
+                "Halaman Akhir · Kembali",
+                bx,
+                by,
+                1.0f,
+                360L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+        }
+        lastPageSawCount = 0
+
+        if (consecutiveNoMoveFlips >= 2 || pageFlipCount >= 9) {
+            resetScrollTrackingState()
+            val (bx, by) = detectRedScrollBackButton(frame) ?: (247f to 218f)
+            return fireTap(
+                "scroll_back_last_page",
+                "Reset Halaman Misi",
+                bx,
+                by,
+                1.0f,
+                360L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+        }
+
+        val approachingLast = (lastSeenPageTotal >= 2 && lastSeenPageCur >= lastSeenPageTotal - 1) ||
+            (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON && pageFlipCount >= 5)
+        val flipGapMs = if (approachingLast) 380L else 240L
+        if (lastPageFlipAtMs > 0L && (now - lastPageFlipAtMs) < flipGapMs) {
+            lastStatus = "Memuat hal. ${if (lastSeenPageCur > 0) lastSeenPageCur + 1 else pageFlipCount + 1}..."
+            return RunnerStepResult("wait_page_flip", lastStatus, tapped = false)
+        }
+
+        val r = fireTap(
+            "mission_next_page",
+            "Hal. Berikutnya (${if (lastSeenPageCur > 0) "$lastSeenPageCur/$lastSeenPageTotal" else "${pageFlipCount + 1}"})",
+            nextArrowX,
+            nextArrowY,
+            nextArrowScore,
+            flipGapMs,
+            RunnerPhase.MISSION_ROOM,
+            true,
+        )
+        if (r.tapped) {
+            pageFlipCount++
+            lastPageFlipAtMs = now
+            lastMissionPageSig = null
+            sigBeforePageFlip = pageSig
+        }
+        return r
     }
 
     private fun blacklistDecision(decisionId: String) {
@@ -1723,11 +1974,11 @@ class MissionRunner(
                 val r = (px ushr 16) and 0xFF
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
-                if (g > 90 && g > r + 25 && g > b + 25) greenPx++
+                if (g >= 82 && g > r + 22 && g > b + 22) greenPx++
                 total++
             }
         }
-        return total > 0 && (greenPx.toFloat() / total.toFloat()) >= 0.18f
+        return total > 0 && (greenPx.toFloat() / total.toFloat()) >= 0.16f
     }
 
     private fun clearBattleState() {
@@ -1796,14 +2047,207 @@ class MissionRunner(
                 val r = (px ushr 16) and 0xFF
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
-                if (g > 105 && g > r + 30 && g > b + 30) {
+                if (g >= 88 && g > r + 24 && g > b + 24) {
                     hits++
-                    if (hits >= 6) return true
+                    if (hits >= 5) return true
                 }
-                x += 4
+                x += 3
             }
-            y += 4
+            y += 3
         }
+        return false
+    }
+
+    private fun hasBlueScrollPixels(frame: RgbFrame, match: MatchResult): Boolean {
+        val x0 = (match.x - 16).coerceIn(0, frame.width - 1)
+        val x1 = (match.x + match.width + 16).coerceIn(x0, frame.width - 1)
+        val y0 = (match.y - 6).coerceIn(0, frame.height - 1)
+        val y1 = (match.y + match.height + 6).coerceIn(y0, frame.height - 1)
+        var blue = 0
+        var total = 0
+        for (y in y0..y1 step 2) {
+            for (x in x0..x1 step 2) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (b >= 145 && b > r + 50 && g in 45..195) blue++
+                total++
+            }
+        }
+        return total > 0 && (blue.toFloat() / total.toFloat()) >= 0.10f
+    }
+
+    /**
+     * Detects the bottom colored roller of an open Mission Scroll (`x=235..410, y=242..270`),
+     * which is NEVER obscured by the top `"This is the last page."` banner!
+     * Royal Blue = Grade A, Vivid Green = Grade B, Vivid Purple = Grade C.
+     */
+    internal fun detectOpenScrollGrade(frame: RgbFrame): MissionGrade {
+        val x0 = 235.coerceIn(0, frame.width - 1)
+        val x1 = 410.coerceIn(x0, frame.width - 1)
+        val y0 = 242.coerceIn(0, frame.height - 1)
+        val y1 = 270.coerceIn(y0, frame.height - 1)
+        var blue = 0
+        var green = 0
+        var purple = 0
+        var total = 0
+        for (y in y0..y1 step 3) {
+            for (x in x0..x1 step 3) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                when {
+                    b >= 130 && b > r + 45 && g in 40..195 -> blue++
+                    g >= 130 && g > r + 40 && g > b + 40 -> green++
+                    r in 55..185 && b >= 85 && (r - g) >= 24 && (b - g) >= 32 -> purple++
+                }
+                total++
+            }
+        }
+        if (total == 0) return MissionGrade.NONE
+        val minCount = (total * 0.22f).toInt().coerceAtLeast(12)
+        return when {
+            blue >= minCount && blue >= green && blue >= purple -> MissionGrade.GRADE_A
+            green >= minCount && green >= blue && green >= purple -> MissionGrade.GRADE_B
+            purple >= minCount && purple >= blue && purple >= green -> MissionGrade.GRADE_C
+            else -> MissionGrade.NONE
+        }
+    }
+
+    /**
+     * Detects the unmistakable vertical stack of Royal Blue (Grade A) -> Bright Green (Grade B) ->
+     * Vivid Purple (Grade C) mission scrolls inside the Mission Room Story panel (`x=240..408`).
+     * Returns `(centerX, gradeACenterY)` ONLY when all 3 colored scroll bands appear in exact vertical order!
+     */
+    internal fun detectMissionRoomGradeStack(frame: RgbFrame): Pair<Float, Float>? {
+        val x0 = 236.coerceIn(0, frame.width - 1)
+        val x1 = 406.coerceIn(x0, frame.width - 1)
+        val yStart = 108.coerceIn(0, frame.height - 1)
+        val yEnd = 258.coerceIn(yStart, frame.height - 1)
+
+        var blueSumY = 0L
+        var blueSumX = 0L
+        var blueRows = 0
+        var bluePxTotal = 0
+
+        var greenSumY = 0L
+        var greenRows = 0
+
+        var purpleSumY = 0L
+        var purpleRows = 0
+
+        val minRowPx = 4
+
+        for (y in yStart..yEnd step 2) {
+            var bCnt = 0
+            var bSumX = 0L
+            var gCnt = 0
+            var pCnt = 0
+            for (x in x0..x1 step 2) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                when {
+                    b >= 130 && b > r + 45 && g in 40..195 -> {
+                        bCnt++
+                        bSumX += x
+                    }
+                    g >= 130 && g > r + 40 && g > b + 40 -> gCnt++
+                    r in 55..185 && b >= 85 && (r - g) >= 24 && (b - g) >= 32 -> pCnt++
+                }
+            }
+            if (bCnt >= minRowPx) {
+                blueSumY += y
+                blueSumX += bSumX
+                bluePxTotal += bCnt
+                blueRows++
+            }
+            if (gCnt >= minRowPx) {
+                greenSumY += y
+                greenRows++
+            }
+            if (pCnt >= minRowPx) {
+                purpleSumY += y
+                purpleRows++
+            }
+        }
+
+        if (blueRows < 5 || greenRows < 5 || purpleRows < 5 || bluePxTotal == 0) return null
+        val blueY = blueSumY.toFloat() / blueRows.toFloat()
+        val greenY = greenSumY.toFloat() / greenRows.toFloat()
+        val purpleY = purpleSumY.toFloat() / purpleRows.toFloat()
+        val dyAB = greenY - blueY
+        val dyBC = purpleY - greenY
+        if (dyAB !in 32f..58f || dyBC !in 32f..58f) return null
+        val centerX = (blueSumX.toFloat() / bluePxTotal.toFloat()).coerceIn(265f, 375f)
+        return centerX to blueY.coerceIn(118f, 168f)
+    }
+
+    /**
+     * Locates the crimson circular Back button (`↩`) at the bottom-left of an open Mission Scroll
+     * (`x=224..274, y=196..238`) so Back taps land dead-center in both 5:3 Blackbar and Full Stretch!
+     */
+    internal fun detectRedScrollBackButton(frame: RgbFrame): Pair<Float, Float>? {
+        val x0 = 224.coerceIn(8, frame.width - 10)
+        val x1 = 274.coerceIn(x0 + 1, frame.width - 9)
+        val y0 = 196.coerceIn(8, frame.height - 10)
+        val y1 = 238.coerceIn(y0 + 1, frame.height - 9)
+        var bestScore = 0f
+        var bestX = -1f
+        var bestY = -1f
+        val half = 7
+        var cy = y0 + half
+        while (cy <= y1 - half) {
+            var cx = x0 + half
+            while (cx <= x1 - half) {
+                var redCnt = 0
+                var whiteCnt = 0
+                var total = 0
+                for (dy in -half..half step 2) {
+                    for (dx in -half..half step 2) {
+                        if (dx * dx + dy * dy > half * half) continue
+                        val px = frame.pixel(cx + dx, cy + dy)
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        if (r >= 135 && g <= 80 && b <= 90 && (r - g) >= 65) {
+                            redCnt++
+                        } else if (r >= 200 && g >= 200 && b >= 200) {
+                            whiteCnt++
+                        }
+                        total++
+                    }
+                }
+                val redFrac = redCnt.toFloat() / total.coerceAtLeast(1).toFloat()
+                val whiteFrac = whiteCnt.toFloat() / total.coerceAtLeast(1).toFloat()
+                if (redFrac >= 0.28f && whiteFrac in 0.06f..0.48f) {
+                    val sc = redFrac + whiteFrac * 0.6f
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        bestX = cx.toFloat()
+                        bestY = cy.toFloat()
+                    }
+                }
+                cx += 3
+            }
+            cy += 3
+        }
+        return if (bestX > 0f) bestX to bestY else null
+    }
+
+    /**
+     * Fast visual check used to prevent Watchdog's 3.8s modal closer (`VillagePopupHandler` / `btn_win_close`)
+     * from misclicking Grade B or closing Mission Room's own red 'X' during slow Cloud VPS frames!
+     */
+    internal fun isMissionRoomScreenVisual(frame: RgbFrame, gray: FloatArray): Boolean {
+        if (detectMissionRoomGradeStack(frame) != null) return true
+        if (detectOpenScrollGrade(frame) != MissionGrade.NONE && detectRedScrollBackButton(frame) != null) return true
+        if (find("btn_mission_next_page", gray, 0.54f, Roi(210, 170, 268, 115)).matched) return true
+        val gA = find("btn_grade_a_mission", gray, 0.58f, Roi(185, 82, 280, 106))
+        if (gA.matched && hasBlueScrollPixels(frame, gA)) return true
         return false
     }
 
@@ -1833,13 +2277,13 @@ class MissionRunner(
     internal fun hasSingleMissionRowOnLastPage(frame: RgbFrame): Boolean {
         var row1Brown = 0
         var row1Total = 0
-        for (y in 74..90 step 2) {
-            for (x in 235..385 step 3) {
+        for (y in 72..92 step 2) {
+            for (x in 242..362 step 3) {
                 val px = frame.pixel(x, y)
                 val r = (px ushr 16) and 0xFF
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
-                if (r in 85..185 && g in 75..170 && b in 60..155 && r >= b + 4) {
+                if (r in 78..192 && g in 68..178 && b in 54..162 && r >= b + 3) {
                     row1Brown++
                 }
                 row1Total++
@@ -1847,13 +2291,13 @@ class MissionRunner(
         }
         var row2LightGrey = 0
         var row2Total = 0
-        for (y in 124..144 step 2) {
-            for (x in 235..385 step 3) {
+        for (y in 124..148 step 2) {
+            for (x in 242..362 step 3) {
                 val px = frame.pixel(x, y)
                 val r = (px ushr 16) and 0xFF
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
-                if (r >= 172 && g >= 172 && b >= 172 && abs(r - b) <= 24) {
+                if (r >= 165 && g >= 165 && b >= 165 && abs(r - b) <= 28) {
                     row2LightGrey++
                 }
                 row2Total++
@@ -1861,7 +2305,7 @@ class MissionRunner(
         }
         val r1Frac = if (row1Total > 0) row1Brown.toFloat() / row1Total.toFloat() else 0f
         val r2Frac = if (row2Total > 0) row2LightGrey.toFloat() / row2Total.toFloat() else 0f
-        return r1Frac >= 0.35f && r2Frac >= 0.55f
+        return r1Frac >= 0.30f && r2Frac >= 0.50f
     }
 
     private fun checkLevelUpPopup(

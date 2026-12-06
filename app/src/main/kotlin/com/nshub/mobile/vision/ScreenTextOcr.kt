@@ -1,10 +1,13 @@
 package com.nshub.mobile.vision
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.nshub.mobile.config.MissionGrade
 import com.nshub.mobile.engine.HudXpReading
 import java.util.concurrent.TimeUnit
 
@@ -177,19 +180,32 @@ class MlKitScreenTextOcr : ScreenTextOcr {
             ch < 420 || cw < 620 -> 2
             else -> 1
         }
-        val bmp = if (scaleFactor > 1) {
+        val scaledBmp = if (scaleFactor > 1) {
             Bitmap.createScaledBitmap(rawBmp, cw * scaleFactor, ch * scaleFactor, true).also {
                 rawBmp.recycle()
             }
         } else {
             rawBmp
         }
+        val pad = if (preprocessWhiteOutlined) 12 else 0
+        val bmp = if (pad > 0) {
+            Bitmap.createBitmap(scaledBmp.width + pad * 2, scaledBmp.height + pad * 2, Bitmap.Config.ARGB_8888).also { padded ->
+                val canvas = Canvas(padded)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(scaledBmp, pad.toFloat(), pad.toFloat(), null)
+                scaledBmp.recycle()
+            }
+        } else {
+            scaledBmp
+        }
+        val contentW = (bmp.width - pad * 2).coerceAtLeast(1).toFloat()
+        val contentH = (bmp.height - pad * 2).coerceAtLeast(1).toFloat()
         return try {
             val image = InputImage.fromBitmap(bmp, 0)
             val result = Tasks.await(recognizer.process(image), 900L, TimeUnit.MILLISECONDS)
             val out = mutableListOf<OcrLine>()
-            val scaleX = canonicalRoi.w.toFloat() / bmp.width.toFloat()
-            val scaleY = canonicalRoi.h.toFloat() / bmp.height.toFloat()
+            val scaleX = canonicalRoi.w.toFloat() / contentW
+            val scaleY = canonicalRoi.h.toFloat() / contentH
             for (block in result.textBlocks) {
                 for (line in block.lines) {
                     val box = line.boundingBox ?: continue
@@ -198,10 +214,10 @@ class MlKitScreenTextOcr : ScreenTextOcr {
                     out.add(
                         OcrLine(
                             text = txt,
-                            left = canonicalRoi.x + box.left * scaleX,
-                            top = canonicalRoi.y + box.top * scaleY,
-                            right = canonicalRoi.x + box.right * scaleX,
-                            bottom = canonicalRoi.y + box.bottom * scaleY,
+                            left = canonicalRoi.x + (box.left - pad) * scaleX,
+                            top = canonicalRoi.y + (box.top - pad) * scaleY,
+                            right = canonicalRoi.x + (box.right - pad) * scaleX,
+                            bottom = canonicalRoi.y + (box.bottom - pad) * scaleY,
                         ),
                     )
                 }
@@ -368,16 +384,137 @@ object MissionOcrParser {
     /**
      * Parses page ratio `cur/total` (e.g. `6/7` or `7/7`) from OCR lines.
      */
-    fun parsePageRatio(lines: List<OcrLine>): Pair<Int, Int>? {
+    fun parsePageRatio(lines: List<OcrLine>): Pair<Int, Int>? =
+        findPageRatioLine(lines)?.let { it.first to it.second }
+
+    /**
+     * Returns `(cur, total, line)` for the scroll page indicator (e.g. `7/7`), or null.
+     */
+    fun findPageRatioLine(lines: List<OcrLine>): Triple<Int, Int, OcrLine>? {
         for (line in lines) {
             val m = PAGE_RATIO.find(line.text) ?: continue
             val cur = m.groupValues[1].toIntOrNull() ?: continue
             val total = m.groupValues[2].toIntOrNull() ?: continue
             if (cur in 1..30 && total in 2..30 && cur <= total) {
-                return cur to total
+                return Triple(cur, total, line)
             }
         }
         return null
+    }
+
+    /**
+     * Locates the target Grade scroll (`Grade S/A/B/C Mission`) via OCR inside the Mission Room right panel
+     * (`y >= 68`, strictly below open-scroll headers) so blurry/scaled Cloud VPS frames NEVER get stuck!
+     */
+    fun findGradeScrollTapTarget(lines: List<OcrLine>, targetGrade: MissionGrade): Pair<Float, Float>? {
+        if (targetGrade == MissionGrade.NONE || lines.isEmpty()) return null
+        val gradeIndexMap = mapOf(
+            MissionGrade.GRADE_S to 0,
+            MissionGrade.GRADE_A to 1,
+            MissionGrade.GRADE_B to 2,
+            MissionGrade.GRADE_C to 3,
+        )
+        val targetIdx = gradeIndexMap[targetGrade] ?: return null
+
+        val hits = mutableListOf<Triple<MissionGrade, OcrLine, Boolean>>()
+        for (line in lines) {
+            if (line.centerX < 200f || line.centerY !in 68f..262f) continue
+            val n = normalize(line.text)
+            val hasMissionWord = n.contains("mission") || n.contains("misslon")
+            val grade = when {
+                Regex("\\bgrade\\s+s\\b").containsMatchIn(n) -> MissionGrade.GRADE_S
+                Regex("\\bgrade\\s+a\\b").containsMatchIn(n) -> MissionGrade.GRADE_A
+                Regex("\\bgrade\\s+b\\b").containsMatchIn(n) -> MissionGrade.GRADE_B
+                Regex("\\bgrade\\s+c\\b").containsMatchIn(n) -> MissionGrade.GRADE_C
+                else -> null
+            } ?: continue
+            hits.add(Triple(grade, line, hasMissionWord))
+        }
+        if (hits.isEmpty()) return null
+        // Require either explicit "Mission" word OR >= 2 Grade rows stacked so random text cannot false-match
+        val distinctGrades = hits.map { it.first }.distinct().size
+        if (distinctGrades < 2 && hits.none { it.third }) return null
+
+        val direct = hits.firstOrNull { it.first == targetGrade }
+        if (direct != null) {
+            return direct.second.centerX.coerceIn(250f, 395f) to direct.second.centerY.coerceIn(82f, 250f)
+        }
+        val anchor = hits.first()
+        val anchorIdx = gradeIndexMap[anchor.first] ?: return null
+        val computedY = (anchor.second.centerY + (targetIdx - anchorIdx) * 45.5f).coerceIn(82f, 250f)
+        return anchor.second.centerX.coerceIn(250f, 395f) to computedY
+    }
+
+    /**
+     * Detects when Mission Room accidentally landed on the `Special` tab (showing `Story` + `Special` tabs
+     * without `Grade S/A/B/C Mission` scrolls) and returns the exact tap point on the `Story` tab!
+     */
+    fun findStoryTabToRecoverFromSpecial(lines: List<OcrLine>): Pair<Float, Float>? {
+        if (lines.isEmpty()) return null
+        val storyLine = lines.firstOrNull { line ->
+            val n = normalize(line.text)
+            (n == "story" || n.startsWith("story ")) && line.centerY in 18f..66f && line.centerX in 185f..325f
+        } ?: return null
+        val hasAnyGradeScroll = lines.any { line ->
+            if (line.centerY < 66f) return@any false
+            val n = normalize(line.text)
+            Regex("\\bgrade\\s+[sabc]\\b").containsMatchIn(n)
+        }
+        if (hasAnyGradeScroll) return null
+        val joined = lines.joinToString(" ") { normalize(it.text) }
+        val looksLikeSpecialTab = joined.contains("special") ||
+            joined.contains("daily") ||
+            joined.contains("tp") ||
+            joined.contains("exam") ||
+            joined.contains("ninja team")
+        if (!looksLikeSpecialTab) return null
+        return storyLine.centerX.coerceIn(210f, 310f) to storyLine.centerY.coerceIn(26f, 56f)
+    }
+
+    /**
+     * Identifies an open Mission Scroll's grade header (`Grade S/A/B/C Mission`) in the upper scroll band (`y < 68`).
+     */
+    fun detectOpenScrollGradeFromOcr(lines: List<OcrLine>): MissionGrade {
+        for (line in lines) {
+            if (line.centerX < 195f || line.centerY !in 14f..68f) continue
+            val n = normalize(line.text)
+            when {
+                Regex("\\bgrade\\s+s\\b").containsMatchIn(n) -> return MissionGrade.GRADE_S
+                Regex("\\bgrade\\s+a\\b").containsMatchIn(n) -> return MissionGrade.GRADE_A
+                Regex("\\bgrade\\s+b\\b").containsMatchIn(n) -> return MissionGrade.GRADE_B
+                Regex("\\bgrade\\s+c\\b").containsMatchIn(n) -> return MissionGrade.GRADE_C
+            }
+        }
+        return MissionGrade.NONE
+    }
+
+    /**
+     * Verifies OCR lines on the right/center Mission Detail modal look genuinely like a Mission Confirm
+     * dialog (never Battle Victory, Mission Success, Level Up, or Select Character!).
+     */
+    fun looksLikeMissionConfirmModal(lines: List<OcrLine>, targetTitle: String): Boolean {
+        if (lines.isEmpty()) return false
+        val joined = lines.joinToString(" ") { normalize(it.text) }
+        if (joined.contains("victory") ||
+            joined.contains("success") ||
+            joined.contains("level up") ||
+            joined.contains("next level") ||
+            joined.contains("select character")
+        ) {
+            return false
+        }
+        if (targetTitle.isNotBlank() && findMatchingMissionLine(lines, targetTitle) != null) {
+            return true
+        }
+        return joined.contains("requirement") ||
+            joined.contains("reward") ||
+            joined.contains("objective") ||
+            joined.contains("accept") ||
+            joined.contains("grade a") ||
+            joined.contains("grade b") ||
+            joined.contains("grade c") ||
+            joined.contains("grade s") ||
+            (joined.contains("xp") && (joined.contains("gold") || joined.contains("lv") || joined.contains("level")))
     }
 
     /**
