@@ -527,16 +527,116 @@ class CrossScreenAccuracyTest {
                 }
             }
 
-            // Even with EMPTY templates (missed '>' arrow!) AND NoOp OCR, Grade A 7/7 (phone + 877x493 VPS) selects Row 1!
+            // Even with EMPTY templates (missed '>' arrow!) AND NoOp OCR, Grade A 7/7 (phone + 877x493 VPS)
+            // detects no-move on static last page and selects Row 1 safely (never blind-clicking Page 1/7!)
             for (frameToTest in listOf(scrollOrig, scrollVps)) {
                 for (mode in listOf(DisplayAspectMode.AUTO_BLACKBAR_5_3, DisplayAspectMode.FULL_STRETCH)) {
-                    val noTmplRunner = MissionRunner(emptyStore, matcher, ocr = NoOpScreenTextOcr) { 80_000L }
+                    var tScroll = 80_000L
+                    val noTmplRunner = MissionRunner(emptyStore, matcher, ocr = NoOpScreenTextOcr) { tScroll }
+                    val r1 = noTmplRunner.step(frameToTest, BotConfig(missionMode = MissionMode.THE_LEGENDARY_WEAPON, aspectMode = mode), tapper)
+                    assertEquals("Tick 1 with blind OCR & 0 flips safely probes Next Page first", "mission_next_page", r1.action)
+                    tScroll += 900L // Static 7/7 -> consecutiveNoMoveFlips = 1 + hasSingleMissionRowOnLastPage = true -> clicks Row 1!
                     val res = noTmplRunner.step(frameToTest, BotConfig(missionMode = MissionMode.THE_LEGENDARY_WEAPON, aspectMode = mode), tapper)
-                    assertEquals("Lv78 on Grade A 7/7 must select Row 1 even when '>' template AND OCR both fail (${frameToTest.width}x${frameToTest.height}, $mode)!", "select_mission_row", res.action)
+                    assertEquals("Lv78 on Grade A 7/7 must select Row 1 after 1 unchanged flip even when '>' template AND OCR both fail (${frameToTest.width}x${frameToTest.height}, $mode)!", "select_mission_row", res.action)
                     assertTrue(res.tapped)
                     assertTrue("Row 1 tap Y must be 74..96, got ${res.tapCanonicalY}", res.tapCanonicalY!! in 74f..96f)
                 }
             }
         }
+    }
+
+    @Test
+    fun battleSubmenuPopupClickedBeforeVillageAndNeverEntersWrongLv44Mission() {
+        val store = loadBundledTemplates()
+        val matcher = TemplateMatcher()
+        val tapper = TapDispatcher { _, _ -> true }
+        val cfgLv78 = BotConfig(
+            missionMode = MissionMode.THE_LEGENDARY_WEAPON,
+            aspectMode = DisplayAspectMode.AUTO_BLACKBAR_5_3,
+        )
+
+        // 1. REAL user Cloud VPS screenshot of the 3-button `Mission Room / Challenge Friends / Live PvP` popup!
+        val submenuFile = File("C:/Users/koman/.gemini/antigravity/brain/e8b4efc8-c485-4ee5-8fce-2e7b05f3135f/.user_uploaded/media_1796573110155_fc3a3847.jpg")
+        if (submenuFile.isFile) {
+            val fullShot = loadImage(submenuFile)
+            // Extract exact Android emulator viewport with bottom nav bar (`825x536`) and pure game stage (`825x496`)
+            val androidWithNav = fullShot.cropAndResize(41, 50, 825, 536, 825, 536)
+            val androidPure53 = fullShot.cropAndResize(41, 50, 825, 496, 825, 496)
+
+            // 1a. StageViewport MUST anchor top=0 when bottom Android nav bar shrinks ratio below 5:3!
+            val vpNav = StageViewport.detectFromFrame(androidWithNav, DisplayAspectMode.AUTO_BLACKBAR_5_3)
+            assertEquals("Bottom Android nav bar must anchor viewport at top=0 (never clip Lv/XP HUD!)", 0, vpNav.top)
+            assertEquals(825, vpNav.width)
+
+            // 1b. With FULL bundled templates (background Village 'Mission Room' building still visible on left!),
+            // MissionRunner MUST tap the top green 'Mission Room' button inside the center popup — NOT the left building!
+            for (frameToTest in listOf(androidWithNav, androidPure53)) {
+                for (mode in listOf(DisplayAspectMode.AUTO_BLACKBAR_5_3, DisplayAspectMode.FULL_STRETCH)) {
+                    val runner = MissionRunner(store, matcher, ocr = NoOpScreenTextOcr) { 10_000L }
+                    val res = runner.step(frameToTest, cfgLv78.copy(aspectMode = mode), tapper)
+                    assertEquals(
+                        "Submenu popup (${frameToTest.width}x${frameToTest.height}, $mode) must click open_mission_room_submenu, NEVER background Village building!",
+                        "open_mission_room_submenu",
+                        res.action,
+                    )
+                    assertTrue(res.tapped)
+                    assertTrue("Tap X must land on center green 'Mission Room' pill (195..285), got ${res.tapCanonicalX}", res.tapCanonicalX!! in 195f..285f)
+                    assertTrue("Tap Y must land on top green 'Mission Room' pill (78..112), got ${res.tapCanonicalY}", res.tapCanonicalY!! in 78f..112f)
+                }
+            }
+
+            // 1c. Zero false positives on Select Character (green Create grid), Village, Battle, & Mission Room Grade list!
+            val sampleDir = File("C:/Users/koman/.gemini/antigravity/brain/6200784d-bf42-48dc-ae50-5545bbb31ebd/scratch/android_samples")
+            val checkRunner = MissionRunner(store, matcher) { 20_000L }
+            for (name in listOf(
+                "WhatsApp Image 2026-12-06 at 12.32.50 PM.jpeg",
+                "WhatsApp Image 2026-12-06 at 12.32.51 PM.jpeg",
+                "WhatsApp Image 2026-12-06 at 12.32.51 PM (2).jpeg",
+                "WhatsApp Image 2026-12-06 at 12.32.51 PM (1).jpeg",
+                "WhatsApp Image 2026-12-06 at 12.34.04 PM.jpeg",
+            )) {
+                val f = File(sampleDir, name)
+                if (!f.isFile) continue
+                val img = loadImage(f)
+                val canon = StageViewport.detectFromFrame(img, DisplayAspectMode.AUTO_BLACKBAR_5_3).extractCanonicalFrame(img)
+                assertNull("detectBattleMissionSubmenu must NOT false-match $name!", checkRunner.detectBattleMissionSubmenu(canon))
+            }
+        }
+
+        // 2. Page 1/7 (3-row Grade A scroll with Lv 44 Rock Village on Row 1) — EVEN IF shifted 12px upward!
+        // MUST NEVER trigger single-row Lv 78 shortcut; MUST click mission_next_page!
+        val page1Canvas = IntArray(480 * 288) { 0xFFD9D9D9.toInt() }
+        for (y in 240..274) for (x in 225..425) page1Canvas[y * 480 + x] = 0xFF1474E8.toInt()
+        // 3 brown rows shifted up by 10px (simulating Cloud VPS vertical shift)
+        for (y in 66..82) for (x in 235..390) page1Canvas[y * 480 + x] = 0xFF8B6D52.toInt()
+        for (y in 112..126) for (x in 235..390) page1Canvas[y * 480 + x] = 0xFF8B6D52.toInt()
+        for (y in 158..172) for (x in 235..390) page1Canvas[y * 480 + x] = 0xFF8B6D52.toInt()
+        val nextArrowImg = loadImage(File("src/main/assets/templates/btn_mission_next_page.png"))
+        blitScaled(page1Canvas, 480, 288, nextArrowImg, 404, 210)
+        val page1Frame = RgbFrame(480, 288, page1Canvas)
+
+        val rPage1 = MissionRunner(store, matcher, ocr = NoOpScreenTextOcr) { 30_000L }
+        assertFalse("Shifted 3-row Page 1/7 must NOT pass hasSingleMissionRowOnLastPage!", rPage1.hasSingleMissionRowOnLastPage(page1Frame))
+        val resP1 = rPage1.step(page1Frame, cfgLv78.copy(aspectMode = DisplayAspectMode.FULL_STRETCH), tapper)
+        assertEquals("Lv 78 on Page 1/7 MUST flip to next page, NEVER click Lv 44 Row 1!", "mission_next_page", resP1.action)
+
+        // 3. Mission Confirm Modal Wrong-Mission Rejector:
+        // If Lv 44 "Request from the Rock Village" somehow opens while farming Lv 78, MUST reject & tap Back!
+        val wrongConfirmCanvas = IntArray(480 * 288) { 0xFF5A4330.toInt() }
+        val checkImg = loadImage(File("src/main/assets/templates/btn_mission_confirm_ok.png"))
+        blitScaled(wrongConfirmCanvas, 480, 288, checkImg, 400, 206)
+        drawSyntheticRedBackCircle(wrongConfirmCanvas, 480, 288, cx = 240, cy = 218, radius = 9)
+        val wrongConfirmFrame = RgbFrame(480, 288, wrongConfirmCanvas)
+        val lv44Ocr = ScreenTextOcr { _, _, _ ->
+            listOf(
+                OcrLine("Request from the Rock Village", 205f, 82f, 385f, 98f),
+                OcrLine("Lv 44", 215f, 112f, 255f, 126f),
+            )
+        }
+        val rReject = MissionRunner(store, matcher, ocr = lv44Ocr) { 40_000L }
+        val resReject = rReject.step(wrongConfirmFrame, cfgLv78.copy(aspectMode = DisplayAspectMode.FULL_STRETCH), tapper)
+        assertEquals("Wrong Lv 44 confirm modal while farming Lv 78 MUST reject & tap Back!", "reject_wrong_mission_confirm", resReject.action)
+        assertTrue(resReject.tapped)
+        assertTrue("Reject tap must land on Red Back button X≈240, got ${resReject.tapCanonicalX}", resReject.tapCanonicalX!! in 226f..256f)
     }
 }

@@ -489,6 +489,58 @@ object MissionOcrParser {
     }
 
     /**
+     * Returns true ONLY when OCR on the Mission Detail / Confirm modal clearly proves it is the WRONG mission
+     * (e.g., Lv 44 "Request from the Rock Village" opened while targeting Lv 78 "The Legendary Weapon")!
+     * Never rejects when OCR is empty, blurry, or matches the target mission.
+     */
+    fun isWrongMissionConfirmModal(
+        lines: List<OcrLine>,
+        targetTitle: String,
+        expectedLevel: Int = 0,
+        expectedRewardXp: Int = 0,
+    ): Boolean {
+        if (lines.isEmpty() || targetTitle.isBlank()) return false
+        if (findMatchingMissionLine(lines, targetTitle, expectedRewardXp) != null) return false
+
+        val normTarget = normalize(targetTitle)
+        val joined = lines.joinToString(" ") { normalize(it.text) }
+        if (normTarget.length >= 6 && joined.contains(normTarget)) return false
+        if (expectedRewardXp >= 5000) {
+            val digits = NON_DIGITS.replace(lines.joinToString(" ") { it.text }, "")
+            if (digits.contains(expectedRewardXp.toString())) return false
+        }
+
+        // 1. Explicit Level mismatch inside the confirm scroll (e.g. "Lv 44" when expecting Lv 78!)
+        if (expectedLevel > 0) {
+            for (line in lines) {
+                if (line.centerX < 165f || line.centerY !in 30f..185f) continue
+                val m = LEVEL_TAG.find(line.text) ?: continue
+                val seenLv = m.groupValues[1].toIntOrNull() ?: continue
+                if (seenLv == expectedLevel) return false
+                if (seenLv in 1..100 && kotlin.math.abs(seenLv - expectedLevel) >= 3) {
+                    return true
+                }
+            }
+        }
+
+        // 2. Known conflicting mission title clearly visible on the confirm scroll
+        val knownOtherTitles = listOf(
+            "rock village",
+            "blacksmith",
+            "fierce cats",
+            "assassins plot",
+            "save the temple",
+            "legendary weapon",
+        )
+        for (other in knownOtherTitles) {
+            if (!normTarget.contains(other) && joined.contains(other)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
      * Verifies OCR lines on the right/center Mission Detail modal look genuinely like a Mission Confirm
      * dialog (never Battle Victory, Mission Success, Level Up, or Select Character!).
      */
@@ -515,6 +567,24 @@ object MissionOcrParser {
             joined.contains("grade c") ||
             joined.contains("grade s") ||
             (joined.contains("xp") && (joined.contains("gold") || joined.contains("lv") || joined.contains("level")))
+    }
+
+    /**
+     * Detects Ninja Saga's 3-button Village Battle/Mission submenu popup
+     * (`Mission Room` / `Challenge Friends` / `Live PvP`) via OCR and returns the `Mission Room` button center!
+     */
+    fun findMissionRoomSubmenuButton(lines: List<OcrLine>): Pair<Float, Float>? {
+        if (lines.isEmpty()) return null
+        val mrLine = lines.firstOrNull { line ->
+            val n = normalize(line.text)
+            n.contains("mission room") && line.centerX in 150f..340f && line.centerY in 65f..150f
+        } ?: return null
+        val hasSiblingOption = lines.any { line ->
+            val n = normalize(line.text)
+            n.contains("challenge") || n.contains("live pvp") || n.contains("pvp")
+        }
+        if (!hasSiblingOption) return null
+        return mrLine.centerX.coerceIn(170f, 320f) to mrLine.centerY.coerceIn(72f, 145f)
     }
 
     /**

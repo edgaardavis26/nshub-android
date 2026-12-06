@@ -92,6 +92,25 @@ data class StageViewport(
             val w = frame.width
             val h = frame.height
             val ratio = w.toDouble() / h.toDouble()
+            if (ratio < FLASH_ASPECT - 0.02) {
+                // Cloud VPS / emulator landscape with a bottom Android nav bar (◀ ○ □) shrinks aspect below 5:3.
+                // If Ninja Saga starts right at y=0 (game UI at top) and the dark bar is strictly at the bottom,
+                // anchor top=0 so we NEVER clip the top Lv/XP HUD or shift taps downward!
+                val topBright = measureBandNonBlackFraction(frame, 0, w - 1, 2, (h * 0.03).toInt().coerceAtLeast(8))
+                val botY0 = (h - (h * 0.04).toInt().coerceAtLeast(10)).coerceAtLeast(0)
+                val botBright = measureBandNonBlackFraction(frame, 0, w - 1, botY0, h - 2)
+                if (topBright >= 0.30f && botBright <= 0.16f) {
+                    return StageViewport(
+                        screenWidth = w,
+                        screenHeight = h,
+                        left = 0,
+                        top = 0,
+                        width = w,
+                        height = base.height,
+                    )
+                }
+                return base
+            }
             if (ratio < FLASH_ASPECT + 0.04) {
                 return base
             }
@@ -153,6 +172,30 @@ data class StageViewport(
             }
 
             return base
+        }
+
+        private fun measureBandNonBlackFraction(frame: RgbFrame, x0: Int, x1: Int, y0: Int, y1: Int): Float {
+            val sx0 = x0.coerceIn(0, frame.width - 1)
+            val sx1 = x1.coerceIn(sx0, frame.width - 1)
+            val sy0 = y0.coerceIn(0, frame.height - 1)
+            val sy1 = y1.coerceIn(sy0, frame.height - 1)
+            var nonBlack = 0
+            var total = 0
+            var y = sy0
+            while (y <= sy1) {
+                var x = sx0
+                while (x <= sx1) {
+                    val px = frame.pixel(x, y)
+                    val r = (px ushr 16) and 0xFF
+                    val g = (px ushr 8) and 0xFF
+                    val b = px and 0xFF
+                    if (r > 24 || g > 24 || b > 24) nonBlack++
+                    total++
+                    x += 8
+                }
+                y += 2
+            }
+            return if (total > 0) nonBlack.toFloat() / total.toFloat() else 0f
         }
 
         private fun rowHasContent(frame: RgbFrame, y: Int, x0: Int, x1: Int): Boolean {

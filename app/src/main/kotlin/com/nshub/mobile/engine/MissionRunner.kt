@@ -112,6 +112,7 @@ class MissionRunner(
     private var lastMissionRoomFallbackOcrAtMs: Long = 0L
     private var consecutiveNoMoveFlips: Int = 0
     private var lastMissionRowTapAtMs: Long = 0L
+    private var wrongConfirmRejectCount: Int = 0
 
     // Async HUD XP events queue (populated safely from background OCR coroutine)
     private val pendingAsyncEvents = ArrayDeque<RunnerEvent>()
@@ -234,6 +235,7 @@ class MissionRunner(
         lastMissionRoomFallbackOcrAtMs = 0L
         consecutiveNoMoveFlips = 0
         lastMissionRowTapAtMs = 0L
+        wrongConfirmRejectCount = 0
         synchronized(asyncEventLock) { pendingAsyncEvents.clear() }
         lastScanLatencyMs = 0
         lastProgressAtMs = 0L
@@ -445,6 +447,21 @@ class MissionRunner(
 
         // === INSTANT VILLAGE RE-ENTRY POST-MISSION (<2ms!) ===
         if (now < missionCompletedCooldownUntilMs && isMissionRoomMode(config.missionMode)) {
+            val submenuHit = detectBattleMissionSubmenu(frame)
+            if (submenuHit != null) {
+                clearBattleState()
+                missionCompletedCooldownUntilMs = 0L
+                resetScrollTrackingState()
+                return fireTap(
+                    "open_mission_room_submenu",
+                    "Buka Mission Room (Menu)",
+                    submenuHit.first,
+                    submenuHit.second,
+                    0.99f,
+                    260L,
+                    nextPhase = RunnerPhase.MISSION_ROOM,
+                )
+            }
             val quickMr = find("btn_mission_room", gray, 0.64f, Roi(28, 82, 135, 68))
             if (quickMr.matched) {
                 clearBattleState()
@@ -642,6 +659,42 @@ class MissionRunner(
         }
 
         // === VILLAGE GUARD: Check Village Navigation BEFORE tooltip / dialog / NPC clicks ===
+        // First handle the 3-button Battle/Mission submenu popup (`Mission Room` / `Challenge Friends` / `Live PvP`)
+        // because the background Village `Mission Room` building label stays visible behind it!
+        val battleSubmenuHit = detectBattleMissionSubmenu(frame)
+        if (battleSubmenuHit != null) {
+            if (isMissionRoomMode(config.missionMode)) {
+                clearBattleState()
+                missionCompletedCooldownUntilMs = 0L
+                lastStoryContinueMs = 0L
+                storyNudgeCount = 0
+                lastToxicGoSeenMs = 0L
+                resetScrollTrackingState()
+                return fireTap(
+                    "open_mission_room_submenu",
+                    "Buka Mission Room (Menu)",
+                    battleSubmenuHit.first,
+                    battleSubmenuHit.second,
+                    0.99f,
+                    260L,
+                    nextPhase = RunnerPhase.MISSION_ROOM,
+                )
+            } else {
+                val closeX = BattleAnalyzer.detectRedModalCloseX(frame)
+                if (closeX != null) {
+                    return fireTap(
+                        "close_battle_submenu",
+                        "Tutup Menu Battle",
+                        closeX.first,
+                        closeX.second,
+                        0.96f,
+                        360L,
+                        nextPhase = RunnerPhase.GENERAL,
+                    )
+                }
+            }
+        }
+
         var villageCheckedThisTick = false
         if (isMissionRoomMode(config.missionMode)) {
             villageCheckedThisTick = true
@@ -1304,6 +1357,8 @@ class MissionRunner(
             MatchResult("btn_mission_confirm_ok", false, 0f, 0, 0, 0, 0)
         }
         if (confirmOk.matched && isGreenCheckButton(frame, confirmOk)) {
+            val wrongReject = maybeRejectWrongMissionConfirm(fullScreen, vp, frame, config, fireTap)
+            if (wrongReject != null) return wrongReject
             return fireMissionConfirmTap(confirmOk.centerX, confirmOk.centerY, confirmOk.score, now, fireTap)
         }
 
@@ -1325,14 +1380,16 @@ class MissionRunner(
                 val recentRowSelect = phase == RunnerPhase.MISSION_ROOM &&
                     lastMissionRowTapAtMs > 0L &&
                     (now - lastMissionRowTapAtMs) < 10_000L
-                val ocrConfirmed = if (!recentRowSelect && (now - lastMissionRoomFallbackOcrAtMs) >= 850L) {
+                val modalLines = if (!recentRowSelect && (now - lastMissionRoomFallbackOcrAtMs) >= 850L) {
                     lastMissionRoomFallbackOcrAtMs = now
-                    val modalLines = ocr.recognizeLines(fullScreen, vp, Roi(165, 22, 305, 195))
-                    MissionOcrParser.looksLikeMissionConfirmModal(modalLines, targetTitle)
+                    ocr.recognizeLines(fullScreen, vp, Roi(165, 22, 305, 195))
                 } else {
-                    false
+                    emptyList()
                 }
+                val ocrConfirmed = !recentRowSelect && MissionOcrParser.looksLikeMissionConfirmModal(modalLines, targetTitle)
                 if (recentRowSelect || ocrConfirmed) {
+                    val wrongReject = maybeRejectWrongMissionConfirm(fullScreen, vp, frame, config, fireTap, preReadLines = modalLines.ifEmpty { null })
+                    if (wrongReject != null) return wrongReject
                     return fireMissionConfirmTap(confirmCircle.first, confirmCircle.second, 0.95f, now, fireTap)
                 }
             }
@@ -1367,9 +1424,25 @@ class MissionRunner(
             return fireGradeSelectionTap(gradeStack.first, gradeStack.second, 0.94f, config.effectiveGrade(), fireTap)
         }
 
+        // 4c. 3-button Battle/Mission submenu popup (`Mission Room` / `Challenge Friends` / `Live PvP`)
+        val submenuHit = detectBattleMissionSubmenu(frame)
+        if (submenuHit != null) {
+            resetScrollTrackingState()
+            return fireTap(
+                "open_mission_room_submenu",
+                "Buka Mission Room (Menu)",
+                submenuHit.first,
+                submenuHit.second,
+                0.99f,
+                260L,
+                RunnerPhase.MISSION_ROOM,
+                true,
+            )
+        }
+
         // 5. Mission Room OCR + Open-Scroll Visual Fallback:
-        // Handles (a) accidental 'Special' tab -> tap 'Story', (b) blurry Grade S/A/B/C list via OCR,
-        // and (c) open Mission Scroll when tiny 'btn_mission_next_page' arrow template missed on Cloud VPS!
+        // Handles (a) Battle/Mission submenu via OCR, (b) accidental 'Special' tab -> tap 'Story',
+        // (c) blurry Grade S/A/B/C list via OCR, and (d) open Mission Scroll when '>' template missed!
         val visualOpenScroll = detectOpenScrollGrade(frame) != MissionGrade.NONE && detectRedScrollBackButton(frame) != null
         val allowFallbackScan = visualOpenScroll ||
             phase == RunnerPhase.MISSION_ROOM ||
@@ -1377,9 +1450,25 @@ class MissionRunner(
         if (allowFallbackScan && (visualOpenScroll || (now - lastMissionRoomFallbackOcrAtMs) >= 900L)) {
             val fbLines = if ((now - lastMissionRoomFallbackOcrAtMs) >= 900L) {
                 lastMissionRoomFallbackOcrAtMs = now
-                ocr.recognizeLines(fullScreen, vp, Roi(175, 14, 300, 248))
+                ocr.recognizeLines(fullScreen, vp, Roi(145, 14, 330, 248))
             } else {
                 emptyList()
+            }
+
+            // 5.0. 3-button Battle/Mission submenu via OCR fallback
+            val ocrSubmenu = MissionOcrParser.findMissionRoomSubmenuButton(fbLines)
+            if (ocrSubmenu != null) {
+                resetScrollTrackingState()
+                return fireTap(
+                    "open_mission_room_submenu",
+                    "Buka Mission Room (Menu)",
+                    ocrSubmenu.first,
+                    ocrSubmenu.second,
+                    0.97f,
+                    260L,
+                    RunnerPhase.MISSION_ROOM,
+                    true,
+                )
             }
 
             // 5a. Accidental Special tab -> switch back to Story tab!
@@ -1466,6 +1555,55 @@ class MissionRunner(
         sigBeforePageFlip = null
     }
 
+    private fun expectedMissionLevel(mode: MissionMode): Int = when (mode) {
+        MissionMode.THE_LEGENDARY_WEAPON -> 78
+        MissionMode.SAVE_THE_TEMPLE -> 60
+        MissionMode.FIERCE_CATS -> 45
+        MissionMode.ASSASSINS_PLOT -> 40
+        else -> 0
+    }
+
+    /**
+     * Ported from PC `bot/runner.py`: before accepting a Mission Confirm modal, verify OCR did NOT open
+     * the wrong mission (e.g., Lv 44 "Request from the Rock Village" while farming Lv 78 "The Legendary Weapon").
+     * If clearly wrong, press the Red Back button instead of starting the wrong mission!
+     */
+    private fun maybeRejectWrongMissionConfirm(
+        fullScreen: RgbFrame,
+        vp: StageViewport,
+        frame: RgbFrame,
+        config: BotConfig,
+        fireTap: (String, String, Float, Float, Float, Long, RunnerPhase?, Boolean) -> RunnerStepResult,
+        preReadLines: List<OcrLine>? = null,
+    ): RunnerStepResult? {
+        val targetTitle = config.effectiveTitleQuery()
+        if (targetTitle.isBlank() || wrongConfirmRejectCount >= 3) return null
+        val lines = preReadLines ?: ocr.recognizeOutlinedTextLines(fullScreen, vp, Roi(165, 22, 305, 175))
+        if (lines.isEmpty()) return null
+        val wrong = MissionOcrParser.isWrongMissionConfirmModal(
+            lines = lines,
+            targetTitle = targetTitle,
+            expectedLevel = expectedMissionLevel(config.missionMode),
+            expectedRewardXp = config.missionMode.rewardXp,
+        )
+        if (!wrong) return null
+        wrongConfirmRejectCount++
+        lastMissionRowTapAtMs = 0L
+        lastMissionPageSig = null
+        sigBeforePageFlip = null
+        val (bx, by) = detectRedScrollBackButton(frame) ?: (238f to 218f)
+        return fireTap(
+            "reject_wrong_mission_confirm",
+            "Salah Misi · Kembali",
+            bx,
+            by,
+            0.99f,
+            360L,
+            RunnerPhase.MISSION_ROOM,
+            true,
+        )
+    }
+
     private fun fireMissionConfirmTap(
         cx: Float,
         cy: Float,
@@ -1476,6 +1614,7 @@ class MissionRunner(
         runStartedAtMs = now
         resetScrollTrackingState()
         lastMissionRowTapAtMs = 0L
+        wrongConfirmRejectCount = 0
         battleNumber = 0
         turnNumber = 0
         clearBattleState()
@@ -1673,11 +1812,16 @@ class MissionRunner(
         }
 
         // Bulletproof Last-Page Row-1 Guarantee for Lv 78 "The Legendary Weapon":
-        // In Grade A, ONLY Page 7/7 has a single brown mission row (Row 1 brown bar, Row 2 empty parchment).
-        // Clicking Row 1 directly here works EVEN IF pageFlipCount == 0 (e.g. retried tap or resumed on 7/7)
-        // AND EVEN IF blurry Cloud VPS OCR missed title, XP 76840, "7/7", AND "This is the last page."!
+        // STRICT DOUBLE-LOCK:
+        // 1. NEVER fires if OCR says we are on an earlier page (e.g. 1/7..6/7, where Row 1 is Lv 44 Rock Village!)
+        // 2. Requires EITHER last-page OCR (`7/7` / `"This is the last page."`), OR >= 5 flips, OR >= 1 unchanged flip!
+        // 3. `hasSingleMissionRowOnLastPage` verifies the ENTIRE lower scroll (`y=112..196`) has ZERO Row 2/3 brown bars!
         val isOnLastPage = MissionOcrParser.isLastPage(ocrLines)
+        val clearlyEarlierPage = pageRatio != null && pageRatio.first < pageRatio.second
+        val reachedLastPageSignal = isOnLastPage || pageFlipCount >= 5 || consecutiveNoMoveFlips >= 1
         if (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+            !clearlyEarlierPage &&
+            reachedLastPageSignal &&
             (colorGrade == MissionGrade.GRADE_A || colorGrade == MissionGrade.NONE) &&
             hasSingleMissionRowOnLastPage(frame)
         ) {
@@ -1700,8 +1844,8 @@ class MissionRunner(
 
         // High-confidence template fallback ONLY when OCR returned no lines at all (e.g. NoOp OCR in tests)
         val rowKey = config.missionMode.rowTemplate
-        val earlySkip = (config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
-            pageRatio != null && pageRatio.first <= pageRatio.second - 2)
+        val earlySkip = config.missionMode == MissionMode.THE_LEGENDARY_WEAPON &&
+            (clearlyEarlierPage || (!isOnLastPage && pageFlipCount < 5 && !hasSingleMissionRowOnLastPage(frame)))
         if (rowKey != null && ocrLines.isEmpty() && !earlySkip) {
             val rowMatch = matchMissionRow(rowKey, gray)
             if (rowMatch.matched) {
@@ -2079,6 +2223,129 @@ class MissionRunner(
     }
 
     /**
+     * Detects Ninja Saga's 3-button Village Battle/Mission submenu popup (`Mission Room` / `Challenge Friends` / `Live PvP`):
+     * 3 evenly-spaced wide glossy green horizontal pills stacked in a single center column (`cx ≈ 235`) over a warm brown panel.
+     * MUST run BEFORE Village `btn_mission_room` because the background Village `Mission Room` building remains visible behind it!
+     * Returns the exact center `(x, y)` of the top green `Mission Room` button, or null on any other screen.
+     */
+    internal fun detectBattleMissionSubmenu(frame: RgbFrame): Pair<Float, Float>? {
+        val x0 = 148.coerceIn(0, frame.width - 1)
+        val x1 = 336.coerceIn(x0, frame.width - 1)
+        val y0 = 66.coerceIn(0, frame.height - 1)
+        val y1 = 220.coerceIn(y0, frame.height - 1)
+
+        data class GreenBand(val minY: Int, val maxY: Int, val cx: Float, val width: Int) {
+            val cy: Float get() = (minY + maxY) * 0.5f
+            val height: Int get() = maxY - minY + 1
+        }
+
+        val bands = mutableListOf<GreenBand>()
+        var curMinY = -1
+        var curMaxY = -1
+        var curSumX = 0L
+        var curPx = 0
+        var curMinX = x1
+        var curMaxX = x0
+
+        fun flushBand() {
+            if (curMinY >= 0 && curPx > 0) {
+                val bw = curMaxX - curMinX + 1
+                val bh = curMaxY - curMinY + 1
+                if (bh in 10..36 && bw in 60..172) {
+                    bands.add(GreenBand(curMinY, curMaxY, curSumX.toFloat() / curPx.toFloat(), bw))
+                }
+            }
+            curMinY = -1
+            curMaxY = -1
+            curSumX = 0L
+            curPx = 0
+            curMinX = x1
+            curMaxX = x0
+        }
+
+        for (y in y0..y1 step 2) {
+            var gCnt = 0
+            var rowSumX = 0L
+            var rowMinX = x1
+            var rowMaxX = x0
+            for (x in x0..x1 step 2) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (g >= 70 && (g - r) >= 24 && (g - b) >= 24) {
+                    gCnt++
+                    rowSumX += x
+                    if (x < rowMinX) rowMinX = x
+                    if (x > rowMaxX) rowMaxX = x
+                }
+            }
+            val isGreenRow = gCnt >= 10 && (rowMaxX - rowMinX) >= 50
+            if (isGreenRow) {
+                if (curMinY < 0) {
+                    curMinY = y
+                    curMaxY = y
+                } else if (y - curMaxY <= 10) {
+                    curMaxY = y
+                } else {
+                    flushBand()
+                    curMinY = y
+                    curMaxY = y
+                }
+                curSumX += rowSumX
+                curPx += gCnt
+                if (rowMinX < curMinX) curMinX = rowMinX
+                if (rowMaxX > curMaxX) curMaxX = rowMaxX
+            } else if (curMinY >= 0 && (y - curMaxY) > 10) {
+                flushBand()
+            }
+        }
+        flushBand()
+
+        if (bands.size < 3) return null
+
+        for (i in 0..(bands.size - 3)) {
+            val p1 = bands[i]
+            val p2 = bands[i + 1]
+            val p3 = bands[i + 2]
+            if (p1.cx !in 182f..298f) continue
+            if (abs(p1.cx - p2.cx) > 20f || abs(p2.cx - p3.cx) > 20f) continue
+            val dy12 = p2.cy - p1.cy
+            val dy23 = p3.cy - p2.cy
+            if (dy12 !in 22f..48f || dy23 !in 22f..48f || abs(dy12 - dy23) > 12f) continue
+
+            // Verify warm brown wooden modal background sits in the gaps between the 3 green buttons
+            if (hasWarmBrownGap(frame, p1.cx.toInt(), p1.maxY + 2, p2.minY - 2) &&
+                hasWarmBrownGap(frame, p2.cx.toInt(), p2.maxY + 2, p3.minY - 2)
+            ) {
+                return p1.cx to p1.cy
+            }
+        }
+        return null
+    }
+
+    private fun hasWarmBrownGap(frame: RgbFrame, centerX: Int, yStart: Int, yEnd: Int): Boolean {
+        if (yEnd < yStart) return false
+        val x0 = (centerX - 42).coerceIn(0, frame.width - 1)
+        val x1 = (centerX + 42).coerceIn(x0, frame.width - 1)
+        val sy0 = yStart.coerceIn(0, frame.height - 1)
+        val sy1 = yEnd.coerceIn(sy0, frame.height - 1)
+        var brown = 0
+        var total = 0
+        for (y in sy0..sy1 step 2) {
+            for (x in x0..x1 step 4) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (r >= 95 && g in 55..170 && b <= 115 && (r - b) >= 24) brown++
+                total++
+            }
+        }
+        return total > 0 && (brown.toFloat() / total.toFloat()) >= 0.40f
+    }
+
+    /**
      * Detects the bottom colored roller of an open Mission Scroll (`x=235..410, y=242..270`),
      * which is NEVER obscured by the top `"This is the last page."` banner!
      * Royal Blue = Grade A, Vivid Green = Grade B, Vivid Purple = Grade C.
@@ -2274,6 +2541,13 @@ class MissionRunner(
      * - Row 2 (`x=235..385, y=124..144`) is empty light-grey parchment (no 2nd mission row!)
      * Works identically in both Mobile Blackbar 5:3 and Desktop Full Stretch!
      */
+    /**
+     * Checks the exact structural visual layout of Grade A's last page (`7/7`, "The Legendary Weapon"):
+     * - Row 1 (`x=242..362, y=72..92`) has the warm brown mission title strip
+     * - ENTIRE Row 2 + Row 3 zone (`x=242..362, y=112..196`) is empty light-grey parchment with ZERO brown bars!
+     * Checking the full 84px lower zone guarantees Page 1/7..6/7 (which have 2 more brown rows, like Lv 44 Rock Village!)
+     * can NEVER false-trigger even if Cloud VPS shifts the viewport vertically by ±20px!
+     */
     internal fun hasSingleMissionRowOnLastPage(frame: RgbFrame): Boolean {
         var row1Brown = 0
         var row1Total = 0
@@ -2289,23 +2563,27 @@ class MissionRunner(
                 row1Total++
             }
         }
-        var row2LightGrey = 0
-        var row2Total = 0
-        for (y in 124..148 step 2) {
+        var lowerLightGrey = 0
+        var lowerBrown = 0
+        var lowerTotal = 0
+        for (y in 112..196 step 3) {
             for (x in 242..362 step 3) {
                 val px = frame.pixel(x, y)
                 val r = (px ushr 16) and 0xFF
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
                 if (r >= 165 && g >= 165 && b >= 165 && abs(r - b) <= 28) {
-                    row2LightGrey++
+                    lowerLightGrey++
+                } else if (r in 78..192 && g in 68..178 && b in 54..162 && r >= b + 6) {
+                    lowerBrown++
                 }
-                row2Total++
+                lowerTotal++
             }
         }
         val r1Frac = if (row1Total > 0) row1Brown.toFloat() / row1Total.toFloat() else 0f
-        val r2Frac = if (row2Total > 0) row2LightGrey.toFloat() / row2Total.toFloat() else 0f
-        return r1Frac >= 0.30f && r2Frac >= 0.50f
+        val lowerGreyFrac = if (lowerTotal > 0) lowerLightGrey.toFloat() / lowerTotal.toFloat() else 0f
+        val lowerBrownFrac = if (lowerTotal > 0) lowerBrown.toFloat() / lowerTotal.toFloat() else 1f
+        return r1Frac >= 0.30f && lowerGreyFrac >= 0.68f && lowerBrownFrac <= 0.05f
     }
 
     private fun checkLevelUpPopup(
