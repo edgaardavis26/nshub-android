@@ -100,6 +100,22 @@ enum class MissionMode(
     companion object {
         fun fromId(id: String?): MissionMode =
             entries.firstOrNull { it.id == id } ?: THE_LEGENDARY_WEAPON
+
+        fun fromAlias(raw: String?): MissionMode? {
+            val k = raw?.trim()?.lowercase().orEmpty()
+            if (k.isEmpty()) return null
+            return when (k) {
+                "lw", "lw78", "78", "legendary", "weapon", "the_legendary_weapon" -> THE_LEGENDARY_WEAPON
+                "temple", "60", "save_the_temple", "stt" -> SAVE_THE_TEMPLE
+                "cats", "cat", "45", "fierce", "fierce_cats" -> FIERCE_CATS
+                "assassin", "assassins", "40", "ap", "assassins_plot" -> ASSASSINS_PLOT
+                "blacksmith", "bt", "30", "blacksmith_trouble" -> BLACKSMITH_TROUBLE
+                "rock", "rv", "25", "rock_village" -> ROCK_VILLAGE
+                "custom", "custom_mission" -> CUSTOM_MISSION
+                "battle", "auto", "auto_battle_only" -> AUTO_BATTLE_ONLY
+                else -> entries.firstOrNull { it.id.equals(k, ignoreCase = true) }
+            }
+        }
     }
 }
 
@@ -107,7 +123,12 @@ enum class CombatPreset(val id: String, val label: String, val description: Stri
     LV80_ALA_EDGAR(
         id = "lv80_edgar",
         label = "Level 80 ala Edgar (Lv 78 Cepat)",
-        description = "Combat 1–2 Attack biasa; Combat 3 pakai Slot 1→2→3→4→5..8, tanpa Charge.",
+        description = "Combat 1–2 Attack biasa; Combat 3 fokus Boss & pakai Slot 1→8, Charge sesuai aturan.",
+    ),
+    BOSS_BURST_SMART(
+        id = "boss_burst_smart",
+        label = "Boss Burst Pintar (Hemat C1–2 · Full Burst C3)",
+        description = "Combat 1–2 Attack/hemat CP; Combat 3 fokus Boss + Talent + Slot 1→8 + Charge di Combat 3 saja.",
     ),
     LV70_ALA_EDGAR(
         id = "lv70_edgar",
@@ -117,22 +138,57 @@ enum class CombatPreset(val id: String, val label: String, val description: Stri
     LV60_ALA_EDGAR(
         id = "lv60_edgar",
         label = "Level 60 ala Edgar",
-        description = "Prioritas Slot 6→4→1→2→3 lalu Attack biasa, tanpa Charge.",
+        description = "Prioritas Slot 6→4→1→2→3 (Attack saat HP musuh rendah), tanpa Charge.",
     ),
     DEFAULT_FAST(
         id = "default_fast",
         label = "Default Cepat (Skill + Auto Charge)",
-        description = "Charge jika CP < batas, sisanya pakai Slot 1→8 lalu Attack biasa.",
+        description = "Charge jika CP < batas (sesuai scope Combat), sisanya pakai Slot 1→8 lalu Attack biasa.",
     ),
     CUSTOM_ORDER(
         id = "custom_order",
-        label = "Custom Urutan Slot",
-        description = "Ikuti urutan slot yang kamu atur manual di bawah.",
+        label = "Custom Per-Combat (C1–2 & C3+ Terpisah)",
+        description = "Atur rotasi slot terpisah untuk Combat 1–2 dan Combat 3+ (dukung B1..B8, T1..T8, ATTACK, CHARGE).",
     );
 
     companion object {
         fun fromId(id: String?): CombatPreset =
             entries.firstOrNull { it.id == id } ?: LV80_ALA_EDGAR
+    }
+}
+
+enum class EnemyTargetPriority(val id: String, val label: String) {
+    AUTO_SMART("auto_smart", "Otomatis Pintar (Fokus Boss di C3 · HP Terendah di C1–2)"),
+    BOSS_FIRST("boss_first", "Fokus Boss / Jounin Dulu"),
+    LOWEST_HP("lowest_hp", "Habisi HP Terendah Dulu"),
+    HIGHEST_HP("highest_hp", "Fokus HP Tertinggi Dulu"),
+    OFF("off", "Matikan (Target Bawaan Game)");
+
+    companion object {
+        fun fromId(id: String?): EnemyTargetPriority =
+            entries.firstOrNull { it.id == id } ?: AUTO_SMART
+    }
+}
+
+enum class ChargeCombatScope(val id: String, val label: String) {
+    ALL_COMBATS("all", "Semua Combat"),
+    COMBAT_3_ONLY("c3_only", "Hanya Combat 3+ (Boss)"),
+    COMBAT_1_2_ONLY("c12_only", "Hanya Combat 1–2"),
+    NEVER("never", "Jangan Pernah Charge");
+
+    companion object {
+        fun fromId(id: String?): ChargeCombatScope =
+            entries.firstOrNull { it.id == id } ?: ALL_COMBATS
+    }
+}
+
+enum class RecruitMode(val id: String, val label: String) {
+    SMART("smart", "Smart (Level ≤ Karakter, Tertinggi Dulu)"),
+    MANUAL("manual", "Manual (Berdasarkan Nama Teman)");
+
+    companion object {
+        fun fromId(id: String?): RecruitMode =
+            entries.firstOrNull { it.id == id } ?: SMART
     }
 }
 
@@ -147,18 +203,51 @@ enum class DisplayAspectMode(val id: String, val label: String) {
 }
 
 data class BotConfig(
+    // Mission & Combat
     val missionMode: MissionMode = MissionMode.THE_LEGENDARY_WEAPON,
     val customMissionGrade: MissionGrade = MissionGrade.GRADE_A,
     val customMissionTitle: String = "",
     val combatPreset: CombatPreset = CombatPreset.LV80_ALA_EDGAR,
     val customSlotOrder: List<String> = listOf("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "ATTACK"),
+    val customWave12Order: List<String> = listOf("ATTACK"),
     val chargeBelowCpPercent: Int = 20,
     val allowCharge: Boolean = true,
+    val chargeCombatScope: ChargeCombatScope = ChargeCombatScope.ALL_COMBATS,
+    val enemyTargetPriority: EnemyTargetPriority = EnemyTargetPriority.AUTO_SMART,
+    val finisherAttackHpPercent: Int = 15,
+
+    // Auto-Recruit 2 Friends (0/2 -> 2/2)
+    val autoRecruitFriends: Boolean = true,
+    val recruitMode: RecruitMode = RecruitMode.SMART,
+    val recruitFriendNames: String = "",
+    val recruitTargetCount: Int = 2,
+
+    // Target Level & XP Progress
+    val targetLevel: Int = 0, // 0 = auto next level (currentLevel + 1)
+    val stopAtTargetLevel: Boolean = false,
+    val targetRuns: Int = 0,
+
+    // Auto-Reconnect & Anti-Stuck Watchdog
+    val autoReconnectEnabled: Boolean = true,
+    val stuckTimeoutSeconds: Int = 45,
+    val autoRelaunchOnFreeze: Boolean = true,
+    val characterSlot: Int = 1,
+
+    // Discord Notifications & Remote Control (stored locally in SharedPreferences)
+    val discordWebhookUrl: String = "",
+    val discordReportEveryRuns: Int = 10,
+    val discordNotifyLevelUp: Boolean = true,
+    val discordNotifyStuck: Boolean = true,
+    val discordIncludeScreenshot: Boolean = true,
+    val discordRemoteEnabled: Boolean = false,
+    val discordBotToken: String = "",
+    val discordChannelId: String = "",
+
+    // Display & Battery
     val aspectMode: DisplayAspectMode = DisplayAspectMode.AUTO_BLACKBAR_5_3,
     val keepScreenOn: Boolean = true,
     val dimScreenWhileRunning: Boolean = false,
     val loopIntervalMs: Long = 45L,
-    val targetRuns: Int = 0,
 ) {
     fun effectiveGrade(): MissionGrade =
         if (missionMode == MissionMode.CUSTOM_MISSION) customMissionGrade else missionMode.grade
@@ -166,31 +255,66 @@ data class BotConfig(
     fun effectiveTitleQuery(): String =
         if (missionMode == MissionMode.CUSTOM_MISSION) customMissionTitle.trim() else missionMode.titleQuery
 
+    fun parsedRecruitNames(): List<String> = recruitFriendNames
+        .split(",")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
     companion object {
         private const val PREFS_NAME = "nshub_mobile_prefs"
 
+        private fun parseSlotList(raw: String?, fallback: List<String>): List<String> = raw
+            ?.split(",")
+            ?.map { it.trim().uppercase() }
+            ?.filter { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() }
+            ?: fallback
+
         fun load(context: Context): BotConfig {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val rawOrder = prefs.getString("custom_slot_order", null)
-            val parsedOrder = rawOrder
-                ?.split(",")
-                ?.map { it.trim().uppercase() }
-                ?.filter { it.isNotEmpty() }
-                ?.takeIf { it.isNotEmpty() }
-                ?: listOf("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "ATTACK")
+            val parsedOrder = parseSlotList(
+                prefs.getString("custom_slot_order", null),
+                listOf("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "ATTACK"),
+            )
+            val parsedWave12 = parseSlotList(
+                prefs.getString("custom_wave12_order", null),
+                listOf("ATTACK"),
+            )
             return BotConfig(
                 missionMode = MissionMode.fromId(prefs.getString("mission_mode", null)),
                 customMissionGrade = MissionGrade.fromId(prefs.getString("custom_mission_grade", null)),
                 customMissionTitle = prefs.getString("custom_mission_title", "") ?: "",
                 combatPreset = CombatPreset.fromId(prefs.getString("combat_preset", null)),
                 customSlotOrder = parsedOrder,
+                customWave12Order = parsedWave12,
                 chargeBelowCpPercent = prefs.getInt("charge_below_cp", 20).coerceIn(0, 80),
                 allowCharge = prefs.getBoolean("allow_charge", true),
+                chargeCombatScope = ChargeCombatScope.fromId(prefs.getString("charge_combat_scope", null)),
+                enemyTargetPriority = EnemyTargetPriority.fromId(prefs.getString("enemy_target_priority", null)),
+                finisherAttackHpPercent = prefs.getInt("finisher_attack_hp_pct", 15).coerceIn(0, 45),
+                autoRecruitFriends = prefs.getBoolean("auto_recruit_friends", true),
+                recruitMode = RecruitMode.fromId(prefs.getString("recruit_mode", null)),
+                recruitFriendNames = prefs.getString("recruit_friend_names", "") ?: "",
+                recruitTargetCount = prefs.getInt("recruit_target_count", 2).coerceIn(1, 2),
+                targetLevel = prefs.getInt("target_level", 0).coerceIn(0, 100),
+                stopAtTargetLevel = prefs.getBoolean("stop_at_target_level", false),
+                targetRuns = prefs.getInt("target_runs", 0).coerceAtLeast(0),
+                autoReconnectEnabled = prefs.getBoolean("auto_reconnect_enabled", true),
+                stuckTimeoutSeconds = prefs.getInt("stuck_timeout_sec", 45).coerceIn(20, 300),
+                autoRelaunchOnFreeze = prefs.getBoolean("auto_relaunch_on_freeze", true),
+                characterSlot = prefs.getInt("character_slot", 1).coerceIn(1, 6),
+                discordWebhookUrl = prefs.getString("discord_webhook_url", "") ?: "",
+                discordReportEveryRuns = prefs.getInt("discord_report_every_runs", 10).coerceIn(0, 200),
+                discordNotifyLevelUp = prefs.getBoolean("discord_notify_level_up", true),
+                discordNotifyStuck = prefs.getBoolean("discord_notify_stuck", true),
+                discordIncludeScreenshot = prefs.getBoolean("discord_include_screenshot", true),
+                discordRemoteEnabled = prefs.getBoolean("discord_remote_enabled", false),
+                discordBotToken = prefs.getString("discord_bot_token", "") ?: "",
+                discordChannelId = prefs.getString("discord_channel_id", "") ?: "",
                 aspectMode = DisplayAspectMode.fromId(prefs.getString("aspect_mode", null)),
                 keepScreenOn = prefs.getBoolean("keep_screen_on", true),
                 dimScreenWhileRunning = prefs.getBoolean("dim_screen", false),
                 loopIntervalMs = prefs.getLong("loop_interval_ms", 45L).coerceIn(30L, 400L),
-                targetRuns = prefs.getInt("target_runs", 0).coerceAtLeast(0),
             )
         }
 
@@ -202,13 +326,35 @@ data class BotConfig(
                 .putString("custom_mission_title", config.customMissionTitle)
                 .putString("combat_preset", config.combatPreset.id)
                 .putString("custom_slot_order", config.customSlotOrder.joinToString(","))
+                .putString("custom_wave12_order", config.customWave12Order.joinToString(","))
                 .putInt("charge_below_cp", config.chargeBelowCpPercent)
                 .putBoolean("allow_charge", config.allowCharge)
+                .putString("charge_combat_scope", config.chargeCombatScope.id)
+                .putString("enemy_target_priority", config.enemyTargetPriority.id)
+                .putInt("finisher_attack_hp_pct", config.finisherAttackHpPercent)
+                .putBoolean("auto_recruit_friends", config.autoRecruitFriends)
+                .putString("recruit_mode", config.recruitMode.id)
+                .putString("recruit_friend_names", config.recruitFriendNames)
+                .putInt("recruit_target_count", config.recruitTargetCount)
+                .putInt("target_level", config.targetLevel)
+                .putBoolean("stop_at_target_level", config.stopAtTargetLevel)
+                .putInt("target_runs", config.targetRuns)
+                .putBoolean("auto_reconnect_enabled", config.autoReconnectEnabled)
+                .putInt("stuck_timeout_sec", config.stuckTimeoutSeconds)
+                .putBoolean("auto_relaunch_on_freeze", config.autoRelaunchOnFreeze)
+                .putInt("character_slot", config.characterSlot)
+                .putString("discord_webhook_url", config.discordWebhookUrl)
+                .putInt("discord_report_every_runs", config.discordReportEveryRuns)
+                .putBoolean("discord_notify_level_up", config.discordNotifyLevelUp)
+                .putBoolean("discord_notify_stuck", config.discordNotifyStuck)
+                .putBoolean("discord_include_screenshot", config.discordIncludeScreenshot)
+                .putBoolean("discord_remote_enabled", config.discordRemoteEnabled)
+                .putString("discord_bot_token", config.discordBotToken)
+                .putString("discord_channel_id", config.discordChannelId)
                 .putString("aspect_mode", config.aspectMode.id)
                 .putBoolean("keep_screen_on", config.keepScreenOn)
                 .putBoolean("dim_screen", config.dimScreenWhileRunning)
                 .putLong("loop_interval_ms", config.loopIntervalMs)
-                .putInt("target_runs", config.targetRuns)
                 .apply()
         }
     }

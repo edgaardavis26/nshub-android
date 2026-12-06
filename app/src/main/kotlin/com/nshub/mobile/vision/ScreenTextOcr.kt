@@ -5,6 +5,7 @@ import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.nshub.mobile.engine.HudXpReading
 import java.util.concurrent.TimeUnit
 
 /**
@@ -20,6 +21,13 @@ data class OcrLine(
     val centerX: Float get() = (left + right) * 0.5f
     val centerY: Float get() = (top + bottom) * 0.5f
 }
+
+data class OcrRecoveryAction(
+    val kind: String,
+    val label: String,
+    val tapX: Float,
+    val tapY: Float,
+)
 
 fun interface ScreenTextOcr {
     fun recognizeLines(
@@ -38,8 +46,9 @@ object NoOpScreenTextOcr : ScreenTextOcr {
 }
 
 /**
- * Offline on-device Google ML Kit OCR for reading Ninja Saga Android Roboto mission titles,
- * page counters ("7/7"), and "This is the last page." banners at full capture clarity.
+ * Offline on-device Google ML Kit OCR for reading Ninja Saga mission titles, page counters,
+ * HUD Level/XP bars, Team 0/2..2/2 badges, Friend card names/levels, Boss names, and
+ * Disconnect/Login recovery dialogs at full capture clarity.
  */
 class MlKitScreenTextOcr : ScreenTextOcr {
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -103,13 +112,50 @@ class MlKitScreenTextOcr : ScreenTextOcr {
 }
 
 /**
- * Font-agnostic fuzzy matcher for Ninja Saga mission titles and Mission Scroll page status.
+ * Font-agnostic fuzzy parser for Ninja Saga mission titles, HUD Level/XP, Team counter,
+ * Friend cards, Boss enemy names, and Disconnect/Reconnect popups.
  */
 object MissionOcrParser {
     private val NON_ALNUM = Regex("[^a-z0-9\\s]")
     private val SPACES = Regex("\\s+")
     private val PAGE_RATIO = Regex("\\b(\\d{1,2})\\s*/\\s*(\\d{1,2})\\b")
+    private val TEAM_RATIO = Regex("\\b([0-2])\\s*/\\s*([1-4])\\b")
+    private val XP_RATIO = Regex("(\\d[\\d,.\\s]{0,11}?)\\s*[/|\\\\]\\s*(\\d[\\d,.\\s]{2,11})")
+    private val LEVEL_TAG = Regex("(?:lv\\.?|level)\\s*(\\d{1,3})", RegexOption.IGNORE_CASE)
+    private val PURE_LEVEL = Regex("^(\\d{1,3})$")
+    private val NON_DIGITS = Regex("\\D")
     private val STOP_WORDS = setOf("the", "of", "in", "on", "to", "a", "an", "from", "for", "mission", "grade")
+
+    private val DISCONNECT_KEYWORDS = listOf(
+        "connection",
+        "disconnect",
+        "reconnect",
+        "server error",
+        "session expired",
+        "timed out",
+        "timeout",
+        "logged in",
+        "another location",
+        "login failed",
+        "network error",
+        "unable to connect",
+        "server busy",
+        "maintenance",
+        "reload",
+        "please login",
+    )
+
+    private val LOGIN_BUTTON_LABELS = listOf(
+        "reconnect",
+        "retry",
+        "reload",
+        "play now",
+        "start game",
+        "enter game",
+        "login",
+        "ok",
+        "confirm",
+    )
 
     fun normalize(raw: String): String = raw
         .lowercase()
@@ -130,16 +176,19 @@ object MissionOcrParser {
         var bestScore = 0f
 
         for (line in lines) {
-            // Only consider lines inside the mission row vertical band (ignore top "last page" banner & bottom page counter)
             if (line.centerY < 48f || line.centerY > 215f) continue
             val normLine = normalize(line.text)
             if (normLine.length < 3) continue
-            if (normLine.contains("last page") || normLine.contains("grade a") || normLine.contains("grade b") || normLine.contains("grade c") || normLine.contains("grade s")) {
+            if (normLine.contains("last page") ||
+                normLine.contains("grade a") ||
+                normLine.contains("grade b") ||
+                normLine.contains("grade c") ||
+                normLine.contains("grade s")
+            ) {
                 continue
             }
 
-            // Direct substring match
-            if (normLine.contains(normTarget) || normTarget.contains(normLine) && normLine.length >= normTarget.length * 0.7) {
+            if (normLine.contains(normTarget) || (normTarget.contains(normLine) && normLine.length >= normTarget.length * 0.7)) {
                 return line
             }
 
@@ -194,6 +243,201 @@ object MissionOcrParser {
             val n = normalize(line.text)
             n.contains("select character") || (n.contains("select") && n.contains("char"))
         }
+
+    /**
+     * Parses Ninja Saga top-left HUD Level & XP bar (`Lv 84`, `5011484 / 7807145`).
+     * Distinguishes the XP bar from HP/CP/SP bars by vertical band (`y >= 28` in 480x288)
+     * and denominator magnitude (`maxXp >= 500` or largest ratio in HUD).
+     */
+    fun parseHudXpAndLevel(lines: List<OcrLine>): HudXpReading? {
+        if (lines.isEmpty()) return null
+        var parsedLevel: Int? = null
+        var bestCurXp: Long? = null
+        var bestMaxXp: Long? = null
+
+        for (line in lines) {
+            val raw = line.text.trim()
+            if (raw.isEmpty()) continue
+
+            // 1. Check yellow Lv badge (upper-left corner x < 48, y < 18) or explicit "Lv XX"
+            val lvTag = LEVEL_TAG.find(raw)
+            if (lvTag != null) {
+                val lv = lvTag.groupValues[1].toIntOrNull()
+                if (lv != null && lv in 1..100) parsedLevel = lv
+            } else if (line.centerX < 46f && line.centerY < 18f) {
+                val num = PURE_LEVEL.find(raw.replace("O", "0").replace("o", "0"))?.groupValues?.get(1)?.toIntOrNull()
+                if (num != null && num in 1..100) parsedLevel = num
+            }
+
+            // 2. Check XP ratio `cur / max` inside the XP bar vertical band (y ≈ 28..39 in 480x288)
+            val cleaned = raw
+                .replace('O', '0')
+                .replace('o', '0')
+                .replace('S', '5')
+                .replace('s', '5')
+                .replace('I', '1')
+                .replace('l', '1')
+            val m = XP_RATIO.find(cleaned)
+            if (m != null) {
+                val left = NON_DIGITS.replace(m.groupValues[1], "")
+                val right = NON_DIGITS.replace(m.groupValues[2], "")
+                val cur = left.toLongOrNull()
+                val mx = right.toLongOrNull()
+                if (cur != null && mx != null && mx >= 100L && cur <= (mx * 1.05).toLong()) {
+                    // Prefer lines in the XP row (y in 27..40) or with larger max value (XP >> HP/CP/SP)
+                    val inXpBand = line.centerY in 27f..40f
+                    val prevBest = bestMaxXp ?: 0L
+                    if (inXpBand || mx > prevBest && line.centerY >= 24f) {
+                        if (inXpBand || bestMaxXp == null || mx > prevBest * 2L) {
+                            bestCurXp = cur.coerceAtMost(mx)
+                            bestMaxXp = mx
+                        }
+                    }
+                }
+            }
+        }
+
+        if (parsedLevel == null && bestMaxXp == null) return null
+        return HudXpReading(level = parsedLevel, currentXp = bestCurXp, maxXp = bestMaxXp)
+    }
+
+    /**
+     * Parses Ninja Saga top HUD `Team 0/2`, `Team 1/2`, `Team 2/2` badge.
+     */
+    fun parseTeamCount(lines: List<OcrLine>): Pair<Int, Int>? {
+        for (line in lines) {
+            val cleaned = line.text
+                .replace('O', '0')
+                .replace('o', '0')
+                .replace('I', '1')
+                .replace('l', '1')
+                .replace('Z', '2')
+            val m = TEAM_RATIO.find(cleaned) ?: continue
+            val cur = m.groupValues[1].toIntOrNull() ?: continue
+            val max = m.groupValues[2].toIntOrNull() ?: continue
+            if (cur in 0..max && max in 1..4) {
+                return cur to max
+            }
+        }
+        return null
+    }
+
+    /**
+     * Parses a friend's level (`Lv 84`, `Lv.46`) from OCR lines above a Recruit card button.
+     */
+    fun parseFriendLevel(lines: List<OcrLine>): Int? {
+        for (line in lines) {
+            val m = LEVEL_TAG.find(line.text) ?: continue
+            val lv = m.groupValues[1].toIntOrNull()
+            if (lv != null && lv in 1..100) return lv
+        }
+        return null
+    }
+
+    /**
+     * Checks whether any OCR line on a friend card matches one of the configured manual friend names.
+     */
+    fun matchFriendName(lines: List<OcrLine>, desiredNames: List<String>): String? {
+        if (desiredNames.isEmpty() || lines.isEmpty()) return null
+        for (desired in desiredNames) {
+            val normTarget = normalize(desired).replace(" ", "")
+            if (normTarget.length < 2) continue
+            for (line in lines) {
+                val normLine = normalize(line.text).replace(" ", "")
+                if (normLine.length < 2) continue
+                if (normLine.contains(normTarget) || normTarget.contains(normLine) && normLine.length >= 3) {
+                    return desired
+                }
+                if (tokenSimilarity(normLine, normTarget) >= 0.72f) {
+                    return desired
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Detects Ninja Saga recruit limit / already-in-team popup text via OCR.
+     * Returns `(isRecruitPopup, isMaxFriends)`.
+     */
+    fun detectRecruitErrorPopup(lines: List<OcrLine>): Pair<Boolean, Boolean> {
+        var isPopup = false
+        var isMax = false
+        for (line in lines) {
+            val n = normalize(line.text)
+            if (n.contains("more than 2") || n.contains("max friend") || n.contains("party is full")) {
+                isPopup = true
+                isMax = true
+            } else if (n.contains("cannot recruit") || n.contains("in team with") || n.contains("already in")) {
+                isPopup = true
+            }
+        }
+        return isPopup to isMax
+    }
+
+    /**
+     * Detects disconnect / session expired / login / Play Now screens and returns the best tap target.
+     */
+    fun detectDisconnectOrLoginAction(lines: List<OcrLine>): OcrRecoveryAction? {
+        if (lines.isEmpty()) return null
+        val joined = lines.joinToString(" ") { normalize(it.text) }
+        val hasDisconnectSignal = DISCONNECT_KEYWORDS.any { joined.contains(it) }
+        val playNowLine = lines.firstOrNull { line ->
+            val n = normalize(line.text)
+            n == "play now" || n == "start game" || n == "enter game" || n == "reconnect" || n == "retry"
+        }
+
+        if (playNowLine != null) {
+            return OcrRecoveryAction(
+                kind = "ocr_reconnect_play",
+                label = "Auto-Reconnect (${playNowLine.text.take(18)})",
+                tapX = playNowLine.centerX.coerceIn(20f, 460f),
+                tapY = playNowLine.centerY.coerceIn(20f, 268f),
+            )
+        }
+
+        if (!hasDisconnectSignal) return null
+
+        // Look for an explicit OK / Retry / Reconnect / Login button line inside the modal
+        for (btnLabel in LOGIN_BUTTON_LABELS) {
+            val hit = lines.firstOrNull { line ->
+                val n = normalize(line.text)
+                n == btnLabel || (btnLabel.length >= 4 && n.contains(btnLabel))
+            }
+            if (hit != null) {
+                return OcrRecoveryAction(
+                    kind = "ocr_disconnect_ok",
+                    label = "Reconnect: ${hit.text.take(18)}",
+                    tapX = hit.centerX.coerceIn(20f, 460f),
+                    tapY = hit.centerY.coerceIn(20f, 268f),
+                )
+            }
+        }
+
+        // Standard Ninja Saga center modal green OK button fallback
+        return OcrRecoveryAction(
+            kind = "ocr_disconnect_center_ok",
+            label = "Reconnect Popup OK",
+            tapX = 240f,
+            tapY = 178f,
+        )
+    }
+
+    /**
+     * Checks if OCR text indicates a Boss / Jounin / Leader enemy name.
+     */
+    fun isBossEnemyName(raw: String): Boolean {
+        val n = normalize(raw)
+        return n.contains("jounin") ||
+            n.contains("jonin") ||
+            n.contains("boss") ||
+            n.contains("leader") ||
+            n.contains("chief") ||
+            n.contains("king") ||
+            n.contains("lord") ||
+            n.contains("master") ||
+            n.contains("kage")
+    }
 
     private fun tokenSimilarity(a: String, b: String): Float {
         if (a == b) return 1f

@@ -16,12 +16,13 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.nshub.mobile.engine.RunnerMetrics
+import com.nshub.mobile.engine.XpProgressTracker
 import kotlin.math.abs
 
 /**
  * Draggable Floating HUD Overlay designed to sit cleanly in the Ninja Saga blackbar / screen edge
- * without blocking gameplay controls. Includes Start/Pause, Minimize to tiny "NS" bubble,
- * Stop, and an optional screen-dimming curtain to save battery during long farming sessions.
+ * without blocking gameplay controls. Displays live Level, XP%, Target Level ETA, Team count,
+ * Run stats, Start/Pause, Minimize to tiny "NS" bubble, Stop, and optional battery-saving Dim curtain.
  */
 class FloatingHudController(
     private val context: Context,
@@ -38,6 +39,7 @@ class FloatingHudController(
 
     private var titleText: TextView? = null
     private var statusText: TextView? = null
+    private var xpEtaText: TextView? = null
     private var statsText: TextView? = null
     private var runButton: TextView? = null
     private var dimButton: TextView? = null
@@ -127,15 +129,27 @@ class FloatingHudController(
                 text = "Siap · Tekan ▶"
                 setTextColor(Color.rgb(226, 232, 240))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                maxWidth = (210 * dp).toInt()
+                maxWidth = (224 * dp).toInt()
                 maxLines = 2
             }
             statusText = st
+
+            val xpLine = TextView(context).apply {
+                text = ""
+                setTextColor(Color.rgb(52, 211, 153))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxWidth = (224 * dp).toInt()
+                maxLines = 1
+                visibility = View.GONE
+            }
+            xpEtaText = xpLine
 
             val stats = TextView(context).apply {
                 text = "Run: 0 · Avg: --"
                 setTextColor(Color.rgb(148, 163, 184))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                maxWidth = (224 * dp).toInt()
             }
             statsText = stats
 
@@ -182,6 +196,7 @@ class FloatingHudController(
             controls.addView(stopBtn)
 
             body.addView(st)
+            body.addView(xpLine)
             body.addView(stats)
             body.addView(controls)
 
@@ -198,9 +213,31 @@ class FloatingHudController(
         mainHandler.post {
             dimActive = dimEnabled
             statusText?.text = metrics.lastAction
-            val avgStr = formatShort(metrics.avgRunSeconds)
-            val xpStr = if (metrics.xpPerHour > 0) " · ${metrics.xpPerHour / 1000}k/j" else ""
-            statsText?.text = "Run ${metrics.runsCompleted} · Avg $avgStr$xpStr"
+
+            // Live Level, XP% & ETA Target Level line
+            val xp = metrics.xpProgress
+            if (xp.currentLevel != null) {
+                val pctStr = xp.xpPercent?.let { String.format("%.1f%%", it) } ?: ""
+                val targetPart = if (xp.targetLevel != null) {
+                    val etaPart = xp.etaSeconds?.let { XpProgressTracker.formatDurationShort(it) }
+                    val runsPart = xp.runsRemainingToTarget?.let { "${it}r" }
+                    val detail = listOfNotNull(runsPart, etaPart).joinToString("·")
+                    if (detail.isNotEmpty()) " → Lv${xp.targetLevel} ($detail)" else " → Lv${xp.targetLevel}"
+                } else {
+                    ""
+                }
+                xpEtaText?.apply {
+                    text = "Lv${xp.currentLevel} $pctStr$targetPart"
+                    visibility = View.VISIBLE
+                }
+            } else {
+                xpEtaText?.visibility = View.GONE
+            }
+
+            val avgStr = XpProgressTracker.formatDurationShort(metrics.avgRunSeconds)
+            val xpStr = if (metrics.xpPerHour > 0) " · ${XpProgressTracker.formatCompactXp(metrics.xpPerHour.toLong())}/j" else ""
+            val teamStr = metrics.teamCount?.let { " · 👥$it/${metrics.teamMax}" } ?: ""
+            statsText?.text = "Run ${metrics.runsCompleted} · Avg $avgStr$xpStr$teamStr"
 
             runButton?.apply {
                 text = if (running) "⏸ Jeda" else "▶ Mulai"
@@ -214,7 +251,8 @@ class FloatingHudController(
                 context.resources.displayMetrics.density,
             )
             titleText?.text = if (minimized) {
-                if (running) "⚡ ON" else "⚡ NS"
+                val lvMini = xp.currentLevel?.let { " L$it" } ?: ""
+                if (running) "⚡ ON$lvMini" else "⚡ NS$lvMini"
             } else {
                 if (running) "⚡ NSHUB · ON" else "⚡ NSHUB"
             }
@@ -259,7 +297,6 @@ class FloatingHudController(
                 PixelFormat.TRANSLUCENT,
             )
             try {
-                // Keep floating HUD above the dim curtain by re-attaching if needed
                 wm.addView(curtain, p)
                 dimView = curtain
                 val hud = rootView
@@ -337,13 +374,5 @@ class FloatingHudController(
     private fun chipBg(color: Int, dp: Float): GradientDrawable = GradientDrawable().apply {
         setColor(color)
         cornerRadius = 7 * dp
-    }
-
-    private fun formatShort(sec: Double?): String {
-        if (sec == null || sec <= 0.0) return "--"
-        val total = sec.toInt()
-        val m = total / 60
-        val s = total % 60
-        return if (m > 0) "${m}m${"%02d".format(s)}d" else "${s}d"
     }
 }

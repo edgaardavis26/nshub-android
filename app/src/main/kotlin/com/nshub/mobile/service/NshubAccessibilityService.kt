@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlin.random.Random
 
 /**
- * Root-free Auto-Tap service using Android AccessibilityService.dispatchGesture().
+ * Root-free Auto-Tap, Swipe, and Navigation service using Android AccessibilityService.
  */
 class NshubAccessibilityService : AccessibilityService() {
 
@@ -44,6 +44,24 @@ class NshubAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
     }
+
+    fun swipe(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 260L,
+    ): Boolean {
+        val path = Path().apply {
+            moveTo(x1.coerceAtLeast(1f), y1.coerceAtLeast(1f))
+            lineTo(x2.coerceAtLeast(1f), y2.coerceAtLeast(1f))
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 600L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun pressBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     companion object {
         @Volatile

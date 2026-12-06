@@ -213,6 +213,85 @@ class TemplateMatcher {
         return best
     }
 
+    /**
+     * Finds up to [maxResults] distinct occurrences of [templates] inside [roi] using
+     * coarse-to-fine NCC with non-maximum suppression (e.g. multiple orange "Recruit" buttons).
+     */
+    fun matchAll(
+        grayFrame: FloatArray,
+        frameW: Int,
+        frameH: Int,
+        templates: List<GrayTemplate>,
+        threshold: Float,
+        roi: Roi? = null,
+        maxResults: Int = 6,
+        minDistancePx: Int = 26,
+    ): List<MatchResult> {
+        val candidates = mutableListOf<MatchResult>()
+        for (tmpl in templates) {
+            val tw = tmpl.width
+            val th = tmpl.height
+            val xStart = (roi?.x ?: 0).coerceIn(0, max(0, frameW - tw))
+            val yStart = (roi?.y ?: 0).coerceIn(0, max(0, frameH - th))
+            val xEnd = min(frameW - tw, if (roi != null) roi.x + roi.w - tw else frameW - tw)
+            val yEnd = min(frameH - th, if (roi != null) roi.y + roi.h - th else frameH - th)
+            if (xEnd < xStart || yEnd < yStart || tw > frameW || th > frameH) continue
+
+            val innerStep = if (tw >= 18 && th >= 18) 2 else 1
+            val searchStep = if (th <= 18 || tw <= 36) 1 else 2
+            val coarseThreshold = (threshold - if (searchStep == 1) 0.04f else 0.24f).coerceAtLeast(0.25f)
+            var y = yStart
+            while (y <= yEnd) {
+                var x = xStart
+                while (x <= xEnd) {
+                    val coarse = computeNcc(grayFrame, frameW, x, y, tmpl, innerStep)
+                    if (coarse >= coarseThreshold) {
+                        var bestSc = -1f
+                        var bx = x
+                        var by = y
+                        if (searchStep == 1 && innerStep == 1) {
+                            bestSc = coarse
+                        } else {
+                            val ry0 = max(yStart, y - 2)
+                            val ry1 = min(yEnd, y + 2)
+                            val rx0 = max(xStart, x - 2)
+                            val rx1 = min(xEnd, x + 2)
+                            for (ry in ry0..ry1) {
+                                for (rx in rx0..rx1) {
+                                    val sc = computeNcc(grayFrame, frameW, rx, ry, tmpl, 1)
+                                    if (sc > bestSc) {
+                                        bestSc = sc
+                                        bx = rx
+                                        by = ry
+                                    }
+                                }
+                            }
+                        }
+                        if (bestSc >= threshold) {
+                            candidates.add(MatchResult(tmpl.name, true, bestSc.coerceIn(0f, 1f), bx, by, tw, th))
+                        }
+                    }
+                    x += searchStep
+                }
+                y += searchStep
+            }
+        }
+        if (candidates.isEmpty()) return emptyList()
+        candidates.sortByDescending { it.score }
+        val kept = mutableListOf<MatchResult>()
+        for (c in candidates) {
+            val tooClose = kept.any { k ->
+                kotlin.math.abs(k.centerX - c.centerX) < minDistancePx &&
+                    kotlin.math.abs(k.centerY - c.centerY) < minDistancePx
+            }
+            if (!tooClose) {
+                kept.add(c)
+                if (kept.size >= maxResults) break
+            }
+        }
+        return kept.sortedBy { it.centerX }
+    }
+
     private fun computeNcc(
         grayFrame: FloatArray,
         frameW: Int,

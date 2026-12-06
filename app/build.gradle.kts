@@ -10,8 +10,8 @@ android {
     applicationId = "com.nshub.mobile"
     minSdk = 26
     targetSdk = 35
-    versionCode = 3
-    versionName = "1.0.2"
+    versionCode = 4
+    versionName = "1.1.0"
     buildConfigField("String", "GITHUB_REPO", "\"edgaardavis26/nshub-android\"")
   }
 

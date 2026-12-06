@@ -13,12 +13,18 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.nshub.mobile.MainActivity
 import com.nshub.mobile.config.BotConfig
+import com.nshub.mobile.discord.DiscordNotifier
+import com.nshub.mobile.discord.DiscordRemoteCallbacks
+import com.nshub.mobile.discord.DiscordRemoteController
 import com.nshub.mobile.engine.MissionRunner
+import com.nshub.mobile.engine.RecoveryActions
+import com.nshub.mobile.engine.RunnerEvent
 import com.nshub.mobile.engine.RunnerMetrics
 import com.nshub.mobile.engine.TapDispatcher
 import com.nshub.mobile.overlay.FloatingHudController
 import com.nshub.mobile.vision.AssetTemplateStore
 import com.nshub.mobile.vision.MlKitScreenTextOcr
+import com.nshub.mobile.vision.RgbFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,7 +47,7 @@ data class BotRuntimeState(
 
 /**
  * Foreground service hosting MediaProjection capture, the pure-Kotlin MissionRunner loop,
- * and the draggable Floating HUD Overlay.
+ * draggable Floating HUD Overlay, Auto-Reconnect relauncher, and Discord Notifier + Remote Bot.
  */
 class BotForegroundService : Service() {
 
@@ -51,6 +57,7 @@ class BotForegroundService : Service() {
     private var templateStore: AssetTemplateStore? = null
     private var ocrEngine: MlKitScreenTextOcr? = null
     private var runner: MissionRunner? = null
+    private var discordRemote: DiscordRemoteController? = null
     private var loopJob: Job? = null
 
     @Volatile
@@ -58,6 +65,12 @@ class BotForegroundService : Service() {
 
     @Volatile
     private var dimEnabled: Boolean = false
+
+    @Volatile
+    private var lastCapturedFrame: RgbFrame? = null
+
+    private var lastStuckDiscordSentMs: Long = 0L
+    private var lastReportedRunMilestone: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -138,6 +151,8 @@ class BotForegroundService : Service() {
     private fun initializeEngine(resultCode: Int, data: Intent) {
         val cfg = BotConfig.load(this)
         dimEnabled = cfg.dimScreenWhileRunning
+        lastStuckDiscordSentMs = 0L
+        lastReportedRunMilestone = 0
 
         val store = templateStore ?: AssetTemplateStore.loadFromAssets(this).also { templateStore = it }
         val ocr = ocrEngine ?: MlKitScreenTextOcr().also { ocrEngine = it }
@@ -166,6 +181,55 @@ class BotForegroundService : Service() {
         )
         hud.show(keepScreenOn = cfg.keepScreenOn)
         hudController = hud
+
+        discordRemote?.stop()
+        val remote = DiscordRemoteController(
+            scope = scope,
+            callbacks = object : DiscordRemoteCallbacks {
+                override fun currentConfig(): BotConfig = BotConfig.load(this@BotForegroundService)
+
+                override fun updateConfig(transform: BotConfig.() -> BotConfig) {
+                    val updated = BotConfig.load(this@BotForegroundService).transform()
+                    BotConfig.save(this@BotForegroundService, updated)
+                    pushState()
+                }
+
+                override fun currentMetrics(): RunnerMetrics {
+                    val c = BotConfig.load(this@BotForegroundService)
+                    return runner?.metrics(c) ?: RunnerMetrics()
+                }
+
+                override fun isRunning(): Boolean = isRunningBot
+
+                override fun isDimActive(): Boolean = dimEnabled
+
+                override fun setRunning(running: Boolean) {
+                    isRunningBot = running
+                    if (running) captureManager?.ensureOrientationMatchesScreen()
+                    pushState()
+                }
+
+                override fun setDim(enabled: Boolean) {
+                    dimEnabled = enabled
+                    pushState()
+                }
+
+                override fun triggerReconnect() {
+                    runner?.resetRecoveryState()
+                    relaunchNinjaSagaApp()
+                    pushState()
+                }
+
+                override fun requestStopService() {
+                    shutdownAndStop()
+                }
+
+                override fun captureLatestFrame(): RgbFrame? =
+                    captureManager?.getLatestFrame() ?: lastCapturedFrame
+            },
+        )
+        remote.start()
+        discordRemote = remote
 
         isRunningBot = false
         pushState()
@@ -207,12 +271,21 @@ class BotForegroundService : Service() {
                     cap.ensureOrientationMatchesScreen()
                     val frame = cap.getLatestFrame()
                     if (frame != null) {
+                        lastCapturedFrame = frame
                         val (physW, physH) = cap.physicalScreenSize()
                         val scaleX = if (frame.width > 0 && physW > 0) physW.toFloat() / frame.width.toFloat() else 1f
                         val scaleY = if (frame.height > 0 && physH > 0) physH.toFloat() / frame.height.toFloat() else 1f
                         val tapper = TapDispatcher { sx, sy -> acc.tap(sx * scaleX, sy * scaleY) }
-                        r.step(frame, cfg, tapper)
+                        val recovery = object : RecoveryActions {
+                            override fun swipe(x1: Float, y1: Float, x2: Float, y2: Float): Boolean =
+                                acc.swipe(x1 * scaleX, y1 * scaleY, x2 * scaleX, y2 * scaleY)
+
+                            override fun pressBack(): Boolean = acc.pressBack()
+                        }
+                        val stepRes = r.step(frame, cfg, tapper, recovery)
                         val m = r.metrics(cfg)
+                        handleRunnerEvents(stepRes.events, cfg, m, frame)
+
                         if (cfg.targetRuns > 0 && m.runsCompleted >= cfg.targetRuns) {
                             isRunningBot = false
                         }
@@ -232,6 +305,162 @@ class BotForegroundService : Service() {
                 }
                 delay(cfg.loopIntervalMs)
             }
+        }
+    }
+
+    private fun handleRunnerEvents(
+        events: List<RunnerEvent>,
+        cfg: BotConfig,
+        metrics: RunnerMetrics,
+        frame: RgbFrame,
+    ) {
+        if (events.isEmpty()) return
+        val webhook = cfg.discordWebhookUrl.trim()
+
+        for (ev in events) {
+            when (ev) {
+                is RunnerEvent.MissionCompleted -> {
+                    val interval = cfg.discordReportEveryRuns
+                    if (webhook.isNotEmpty() &&
+                        interval > 0 &&
+                        ev.runsCompleted > 0 &&
+                        ev.runsCompleted != lastReportedRunMilestone &&
+                        ev.runsCompleted % interval == 0
+                    ) {
+                        lastReportedRunMilestone = ev.runsCompleted
+                        val snap = if (cfg.discordIncludeScreenshot) frame else null
+                        sendDiscordAsync(
+                            webhookUrl = webhook,
+                            title = "✅ Laporan Farming NSHUB (#${ev.runsCompleted} Misi)",
+                            description = DiscordNotifier.formatStatusDescription(cfg, metrics, isRunningBot),
+                            color = 0x10B981,
+                            frame = snap,
+                        )
+                    }
+                }
+
+                is RunnerEvent.LevelUp -> {
+                    if (webhook.isNotEmpty() && cfg.discordNotifyLevelUp) {
+                        val lvText = ev.newLevel?.let { "Lv $it" } ?: "Level Baru"
+                        val snap = if (cfg.discordIncludeScreenshot) frame else null
+                        sendDiscordAsync(
+                            webhookUrl = webhook,
+                            title = "🎉 LEVEL UP! Mencapai $lvText",
+                            description = DiscordNotifier.formatStatusDescription(
+                                cfg,
+                                metrics,
+                                isRunningBot,
+                                extraNote = "Karakter berhasil naik ke **$lvText**!",
+                            ),
+                            color = 0xF59E0B,
+                            frame = snap,
+                        )
+                    }
+                }
+
+                is RunnerEvent.ReconnectTriggered -> {
+                    val now = System.currentTimeMillis()
+                    if (webhook.isNotEmpty() && cfg.discordNotifyStuck && (now - lastStuckDiscordSentMs) >= 120_000L) {
+                        lastStuckDiscordSentMs = now
+                        val snap = if (cfg.discordIncludeScreenshot) frame else null
+                        sendDiscordAsync(
+                            webhookUrl = webhook,
+                            title = "🔄 Auto-Reconnect Dipicu",
+                            description = DiscordNotifier.formatStatusDescription(
+                                cfg,
+                                metrics,
+                                isRunningBot,
+                                extraNote = "Terdeteksi disconnect/login: **${ev.reason}**",
+                            ),
+                            color = 0x38BDF8,
+                            frame = snap,
+                        )
+                    }
+                }
+
+                is RunnerEvent.StuckAlert -> {
+                    val now = System.currentTimeMillis()
+                    if (webhook.isNotEmpty() && cfg.discordNotifyStuck && (now - lastStuckDiscordSentMs) >= 180_000L) {
+                        lastStuckDiscordSentMs = now
+                        val snap = if (cfg.discordIncludeScreenshot) frame else null
+                        sendDiscordAsync(
+                            webhookUrl = webhook,
+                            title = "⚠️ Watchdog Anti-Stuck (Lv ${ev.recoveryLevel})",
+                            description = DiscordNotifier.formatStatusDescription(
+                                cfg,
+                                metrics,
+                                isRunningBot,
+                                extraNote = ev.detail,
+                            ),
+                            color = 0xEF4444,
+                            frame = snap,
+                        )
+                    }
+                }
+
+                is RunnerEvent.RelaunchGameRequested -> {
+                    relaunchNinjaSagaApp()
+                }
+
+                is RunnerEvent.TargetReached -> {
+                    isRunningBot = false
+                    if (webhook.isNotEmpty()) {
+                        val snap = if (cfg.discordIncludeScreenshot) frame else null
+                        sendDiscordAsync(
+                            webhookUrl = webhook,
+                            title = "🏆 Target Farming Tercapai!",
+                            description = DiscordNotifier.formatStatusDescription(
+                                cfg,
+                                metrics,
+                                running = false,
+                                extraNote = "**${ev.reason}** — Bot otomatis dijeda.",
+                            ),
+                            color = 0x22C55E,
+                            frame = snap,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendDiscordAsync(
+        webhookUrl: String,
+        title: String,
+        description: String,
+        color: Int,
+        frame: RgbFrame?,
+    ) {
+        scope.launch(Dispatchers.IO) {
+            val jpeg = DiscordNotifier.encodeFrameToJpeg(frame)
+            DiscordNotifier.sendWebhookEmbed(
+                webhookUrl = webhookUrl,
+                title = title,
+                description = description,
+                color = color,
+                jpegBytes = jpeg,
+            )
+        }
+    }
+
+    private fun relaunchNinjaSagaApp(): Boolean {
+        return try {
+            val pm = packageManager
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = pm.queryIntentActivities(launcherIntent, 0)
+            val match = resolved.firstOrNull { info ->
+                val pkg = info.activityInfo.packageName.lowercase()
+                val label = info.loadLabel(pm).toString().lowercase()
+                pkg != packageName && (pkg.contains("ninjasaga") || label.contains("ninja saga"))
+            }
+            val targetPkg = match?.activityInfo?.packageName ?: return false
+            val launch = pm.getLaunchIntentForPackage(targetPkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            } ?: return false
+            startActivity(launch)
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -259,12 +488,15 @@ class BotForegroundService : Service() {
         isRunningBot = false
         loopJob?.cancel()
         loopJob = null
+        discordRemote?.stop()
+        discordRemote = null
         hudController?.hide()
         hudController = null
         captureManager?.stop()
         captureManager = null
         ocrEngine?.close()
         ocrEngine = null
+        lastCapturedFrame = null
         _runtimeState.value = BotRuntimeState()
         scope.cancel()
     }
