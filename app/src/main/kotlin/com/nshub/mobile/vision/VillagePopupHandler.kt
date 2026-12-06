@@ -63,19 +63,20 @@ object VillagePopupHandler {
         }
 
         // 1. Vivid green rectangular pill button (Claim / Get All / OK)
-        findLargestPill(greenMask, rw, rh, minW = 34, maxW = 150, minH = 10, maxH = 34, minArea = 190)?.let { pill ->
-            val fx = x0 + pill.cx
-            val fy = y0 + pill.cy
+        // Guard against Select Character screen which displays 2..5 identical green "Create" buttons!
+        val greenPills = findAllPills(greenMask, rw, rh, minW = 34, maxW = 150, minH = 10, maxH = 34, minArea = 190)
+        if (greenPills.size == 1) {
+            val pill = greenPills[0]
             return VillagePopupAction(
                 kind = "claim",
-                tapX = fx,
-                tapY = fy,
+                tapX = x0 + pill.cx,
+                tapY = y0 + pill.cy,
                 description = "Auto-Claim Tombol Hijau",
             )
         }
 
         // 2. Crimson/red rectangular pill button (Daily Login Lucky Draw SPIN)
-        findLargestPill(crimsonMask, rw, rh, minW = 34, maxW = 150, minH = 10, maxH = 34, minArea = 190)?.let { pill ->
+        findAllPills(crimsonMask, rw, rh, minW = 34, maxW = 150, minH = 10, maxH = 34, minArea = 190).firstOrNull()?.let { pill ->
             // Verify bright yellow/white label text inside the crimson pill (rejects red building roofs!)
             var brightTextPx = 0
             var total = 0
@@ -112,7 +113,7 @@ object VillagePopupHandler {
         val cy: Float,
     )
 
-    private fun findLargestPill(
+    private fun findAllPills(
         mask: BooleanArray,
         rw: Int,
         rh: Int,
@@ -121,11 +122,10 @@ object VillagePopupHandler {
         minH: Int,
         maxH: Int,
         minArea: Int,
-    ): PillBlob? {
+    ): List<PillBlob> {
         val visited = BooleanArray(rw * rh)
         val queue = IntArray(rw * rh)
-        var best: PillBlob? = null
-        var bestScore = 0f
+        val scored = mutableListOf<Pair<Float, PillBlob>>()
 
         for (i in mask.indices) {
             if (!mask[i] || visited[i]) continue
@@ -183,11 +183,8 @@ object VillagePopupHandler {
             val cy = sumY.toFloat() / area.toFloat()
             val centerDist = abs((cx - rw * 0.5f) / max(1, rw).toFloat())
             val score = area.toFloat() * (1.25f - centerDist)
-            if (score > bestScore) {
-                bestScore = score
-                best = PillBlob(minX, minY, maxX, maxY, area, cx, cy)
-            }
+            scored.add(score to PillBlob(minX, minY, maxX, maxY, area, cx, cy))
         }
-        return best
+        return scored.sortedByDescending { it.first }.map { it.second }
     }
 }

@@ -59,6 +59,15 @@ class AssetTemplateStore(
             "btn_mission_success_ok",
             "btn_mission_victory_ok",
             "btn_mission_confirm_ok",
+            "level_up_banner",
+            "mission_success_banner",
+            "mission_victory_banner",
+        )
+
+        private val CHAR_SELECT_SCALES = setOf(
+            "popup_select_character",
+            "btn_play_character",
+            "btn_char_play",
         )
 
         private val SPLIT_MISSION_TITLES = setOf(
@@ -73,6 +82,12 @@ class AssetTemplateStore(
         private fun buildVariants(key: String, fullResBase: GrayTemplate): List<GrayTemplate> {
             val half = fullResBase.scaled(0.495f)
             return when {
+                key in CHAR_SELECT_SCALES -> listOf(
+                    half,
+                    fullResBase.scaled(0.435f),
+                    fullResBase.scaled(0.385f),
+                    fullResBase.scaled(0.555f),
+                )
                 key in TRIPLE_SCALE_POPUPS -> listOf(
                     half,
                     fullResBase.scaled(0.450f),

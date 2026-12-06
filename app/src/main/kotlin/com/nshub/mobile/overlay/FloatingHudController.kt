@@ -60,6 +60,8 @@ class FloatingHudController(
                 flags = flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
             }
 
+            val dm = context.resources.displayMetrics
+            val shortSide = minOf(dm.widthPixels, dm.heightPixels)
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -67,9 +69,10 @@ class FloatingHudController(
                 flags,
                 PixelFormat.TRANSLUCENT,
             ).apply {
+                // Spawn cleanly near bottom-left (never obscures Ninja Saga's top-left Lv/HP/CP/XP HUD!)
                 gravity = Gravity.TOP or Gravity.START
                 x = (6 * dp).toInt()
-                y = (16 * dp).toInt()
+                y = (shortSide - 124 * dp).toInt().coerceAtLeast((150 * dp).toInt())
             }
             hudParams = params
 

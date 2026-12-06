@@ -43,6 +43,12 @@ class XpProgressTracker {
     private var lastObservedTotalXp: Long? = null
     private var sessionStartMs: Long = 0L
 
+    // Multi-frame consensus voting so a single noisy Cloud VPS OCR frame NEVER causes fake Level-Up or fake Auto-Stop!
+    private var levelConfirmed: Boolean = false
+    private var pendingCandidateLevel: Int? = null
+    private var pendingCandidateVotes: Int = 0
+    private var lastEmittedLevelUpLevel: Int = 0
+
     fun reset() {
         startLevel = null
         startTotalXp = null
@@ -53,50 +59,117 @@ class XpProgressTracker {
         measuredXpPerRunEma = null
         lastObservedTotalXp = null
         sessionStartMs = 0L
+        levelConfirmed = false
+        pendingCandidateLevel = null
+        pendingCandidateVotes = 0
+        lastEmittedLevelUpLevel = 0
     }
 
     /**
-     * Records a fresh HUD reading from ML Kit OCR.
-     * Returns true if a genuine Level Up (`newLevel > previousLevel`) occurred.
+     * Records a fresh HUD reading from ML Kit OCR with strict curve validation & multi-frame consensus.
+     * - Rejects any OCR frame whose `maxXp` does not match the Ninja Saga XP curve within ±1.5%.
+     * - Rejects impossible level drops (`new < current`) or multi-level jumps (`new > current + 1`).
+     * - Requires 3 consecutive matching HUD readings before confirming a Level Up from HUD alone
+     *   (real white "Level Up!" popup confirms immediately via [recordLevelUpPopupDetected]).
      */
     fun recordHudReading(reading: HudXpReading, nowMs: Long): Boolean {
-        val inferredLv = reading.maxXp?.let { inferLevelFromMaxXp(it) }
-        val resolvedLevel = when {
-            reading.level != null && inferredLv != null -> {
-                // Trust maxXp inference if OCR misread 1 digit of small yellow Lv badge (e.g. 84 vs 64)
-                if (abs(reading.level - inferredLv) <= 1) reading.level else inferredLv
-            }
-            inferredLv != null -> inferredLv
-            else -> reading.level
-        } ?: currentLevel
+        val rawMax = reading.maxXp ?: return false
+        val inferredLv = inferLevelFromMaxXp(rawMax) ?: return false
+        val rawCur = reading.currentXp ?: return false
+        if (rawCur < 0L || rawCur >= rawMax) return false
 
-        val resolvedMax = reading.maxXp
-            ?: resolvedLevel?.let { xpRequiredForLevel(it) }
-            ?: maxXp
-
-        val resolvedCur = reading.currentXp?.let { cur ->
-            if (resolvedMax != null && resolvedMax > 0L) cur.coerceIn(0L, resolvedMax) else cur
-        } ?: currentXp
-
-        if (resolvedLevel == null && resolvedCur == null) return false
+        // Reject if explicit OCR badge wildly contradicts the exact XP curve denominator
+        if (reading.level != null && abs(reading.level - inferredLv) > 2) {
+            // Still trust exact maxXp only if it matches a known anchor or tight ±0.8% tolerance
+            val expected = xpRequiredForLevel(inferredLv)
+            val err = abs(expected - rawMax).toDouble() / expected.toDouble()
+            if (err > 0.008) return false
+        }
 
         val prevLevel = currentLevel
         var leveledUp = false
 
-        if (resolvedLevel != null && resolvedLevel in 1..100) {
-            if (prevLevel != null && resolvedLevel in (prevLevel + 1)..(prevLevel + 2)) {
-                levelUps += (resolvedLevel - prevLevel)
-                leveledUp = true
+        if (prevLevel == null) {
+            // Initial lock: require 2 consistent readings with exact matching curve level (or trust immediately if exact known anchor!)
+            val isExactAnchor = KNOWN_LEVEL_XP[inferredLv]?.let { abs(it - rawMax) <= (it * 0.005).toLong() } == true
+            if (pendingCandidateLevel == inferredLv) {
+                pendingCandidateVotes++
+            } else {
+                pendingCandidateLevel = inferredLv
+                pendingCandidateVotes = 1
             }
-            if (startLevel == null) startLevel = resolvedLevel
-            currentLevel = resolvedLevel
-        }
-
-        if (resolvedMax != null && resolvedMax >= 100L) {
-            maxXp = resolvedMax
-        }
-        if (resolvedCur != null && resolvedCur >= 0L) {
-            currentXp = resolvedCur
+            val neededVotes = if (isExactAnchor) 1 else 2
+            if (pendingCandidateVotes >= neededVotes) {
+                currentLevel = inferredLv
+                startLevel = inferredLv
+                maxXp = rawMax
+                currentXp = rawCur
+                levelConfirmed = true
+                pendingCandidateLevel = null
+                pendingCandidateVotes = 0
+            } else {
+                // Show provisional XP/level in HUD without locking or allowing TargetReached auto-stop yet!
+                currentLevel = inferredLv
+                maxXp = rawMax
+                currentXp = rawCur
+                levelConfirmed = false
+                return false
+            }
+        } else if (inferredLv == prevLevel) {
+            // Same level -> reset any stray level-up candidate vote & update current XP cleanly!
+            pendingCandidateLevel = null
+            pendingCandidateVotes = 0
+            levelConfirmed = true
+            maxXp = rawMax
+            // Reject wildly implausible backward XP drop on the same level (e.g. OCR missed 1 digit)
+            val prevCur = currentXp
+            if (prevCur == null || rawCur >= prevCur - (rawMax / 20L) || abs(rawCur - prevCur) <= 250_000L) {
+                currentXp = rawCur
+            }
+        } else if (inferredLv == prevLevel + 1) {
+            // Candidate +1 level-up from HUD OCR: require 3 consecutive agreeing readings before emitting LevelUp!
+            if (pendingCandidateLevel == inferredLv) {
+                pendingCandidateVotes++
+            } else {
+                pendingCandidateLevel = inferredLv
+                pendingCandidateVotes = 1
+            }
+            if (pendingCandidateVotes >= 3) {
+                currentLevel = inferredLv
+                maxXp = rawMax
+                currentXp = rawCur
+                levelConfirmed = true
+                pendingCandidateLevel = null
+                pendingCandidateVotes = 0
+                if (inferredLv > lastEmittedLevelUpLevel) {
+                    lastEmittedLevelUpLevel = inferredLv
+                    levelUps++
+                    leveledUp = true
+                }
+            } else {
+                return false
+            }
+        } else {
+            // Impossible level drop (`inferredLv < prevLevel`) or jump (`> +1`):
+            // Only reconsider if our previous level was NOT yet confirmed!
+            if (!levelConfirmed) {
+                if (pendingCandidateLevel == inferredLv) {
+                    pendingCandidateVotes++
+                    if (pendingCandidateVotes >= 2) {
+                        currentLevel = inferredLv
+                        startLevel = inferredLv
+                        maxXp = rawMax
+                        currentXp = rawCur
+                        levelConfirmed = true
+                        pendingCandidateLevel = null
+                        pendingCandidateVotes = 0
+                    }
+                } else {
+                    pendingCandidateLevel = inferredLv
+                    pendingCandidateVotes = 1
+                }
+            }
+            return false
         }
 
         val lv = currentLevel
@@ -111,7 +184,6 @@ class XpProgressTracker {
             val prevTotal = lastObservedTotalXp
             if (prevTotal != null && totalNow > prevTotal) {
                 val delta = (totalNow - prevTotal).toDouble()
-                // Plausible single-mission XP jump (2k..250k) updates real measured XP/run EMA
                 if (delta in 2_000.0..250_000.0) {
                     measuredXpPerRunEma = measuredXpPerRunEma?.let { it * 0.7 + delta * 0.3 } ?: delta
                 }
@@ -140,19 +212,30 @@ class XpProgressTracker {
 
     fun recordLevelUpPopupDetected(detectedNewLevel: Int? = null, detectedNextLevelXp: Long? = null): Boolean {
         val prev = currentLevel
-        val targetLv = detectedNewLevel?.takeIf { it in 2..100 }
+        val inferredFromNextXp = detectedNextLevelXp?.let { inferLevelFromMaxXp(it) }
+        val targetLv = inferredFromNextXp
+            ?: detectedNewLevel?.takeIf { it in 2..100 }
             ?: prev?.let { (it + 1).coerceAtMost(100) }
+        if (targetLv != null && targetLv == lastEmittedLevelUpLevel && levelConfirmed) {
+            return false
+        }
         levelUps++
         if (targetLv != null) {
             if (startLevel == null) startLevel = (targetLv - 1).coerceAtLeast(1)
             currentLevel = targetLv
+            lastEmittedLevelUpLevel = targetLv
             maxXp = detectedNextLevelXp?.takeIf { it >= 100L } ?: xpRequiredForLevel(targetLv)
             currentXp = 0L
+            levelConfirmed = true
+            pendingCandidateLevel = null
+            pendingCandidateVotes = 0
         }
         return true
     }
 
     fun currentLevelOrNull(): Int? = currentLevel
+
+    fun isLevelConfirmed(): Boolean = levelConfirmed && currentLevel != null
 
     fun snapshot(
         configuredTargetLevel: Int,
@@ -176,7 +259,7 @@ class XpProgressTracker {
             else -> null
         }
 
-        val reachedTarget = configuredTargetLevel > 0 && lv != null && lv >= configuredTargetLevel
+        val reachedTarget = configuredTargetLevel > 0 && levelConfirmed && lv != null && lv >= configuredTargetLevel
 
         val xpRemaining = if (lv != null && cur != null && mx != null && effectiveTarget != null) {
             xpRemainingToLevel(lv, cur, mx, effectiveTarget)
@@ -287,7 +370,7 @@ class XpProgressTracker {
                     bestLv = lv
                 }
             }
-            return if (bestLv != null && bestRelErr <= 0.025) bestLv else null
+            return if (bestLv != null && bestRelErr <= 0.015) bestLv else null
         }
 
         fun xpRemainingToLevel(

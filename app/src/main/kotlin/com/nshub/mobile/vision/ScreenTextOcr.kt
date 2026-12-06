@@ -72,13 +72,27 @@ class MlKitScreenTextOcr : ScreenTextOcr {
         for (y in 0 until ch) {
             System.arraycopy(fullScreen.argb, (sy0 + y) * fullScreen.width + sx0, pixels, y * cw, cw)
         }
-        val bmp = Bitmap.createBitmap(pixels, cw, ch, Bitmap.Config.ARGB_8888)
+        val rawBmp = Bitmap.createBitmap(pixels, cw, ch, Bitmap.Config.ARGB_8888)
+        // Upscale tiny low-res crops (e.g. Cloud VPS 800x450 HUD digits or Mission titles) by 2x-3x
+        // so Google ML Kit gets crisp >=16px glyph height instead of blurry 6px text!
+        val scaleFactor = when {
+            ch < 75 || cw < 180 -> 3
+            ch < 160 || cw < 360 -> 2
+            else -> 1
+        }
+        val bmp = if (scaleFactor > 1) {
+            Bitmap.createScaledBitmap(rawBmp, cw * scaleFactor, ch * scaleFactor, true).also {
+                rawBmp.recycle()
+            }
+        } else {
+            rawBmp
+        }
         return try {
             val image = InputImage.fromBitmap(bmp, 0)
-            val result = Tasks.await(recognizer.process(image), 800L, TimeUnit.MILLISECONDS)
+            val result = Tasks.await(recognizer.process(image), 850L, TimeUnit.MILLISECONDS)
             val out = mutableListOf<OcrLine>()
-            val scaleX = canonicalRoi.w.toFloat() / cw.toFloat()
-            val scaleY = canonicalRoi.h.toFloat() / ch.toFloat()
+            val scaleX = canonicalRoi.w.toFloat() / bmp.width.toFloat()
+            val scaleY = canonicalRoi.h.toFloat() / bmp.height.toFloat()
             for (block in result.textBlocks) {
                 for (line in block.lines) {
                     val box = line.boundingBox ?: continue
@@ -176,31 +190,46 @@ object MissionOcrParser {
         var bestScore = 0f
 
         for (line in lines) {
-            if (line.centerY < 48f || line.centerY > 215f) continue
+            // Strictly inside the right-hand Mission Scroll panel (never match left "Your Ninja Team" panel!)
+            if (line.centerY < 48f || line.centerY > 205f) continue
+            if (line.left < 175f || line.centerX < 205f) continue
             val normLine = normalize(line.text)
-            if (normLine.length < 3) continue
+            if (normLine.length < 4) continue
             if (normLine.contains("last page") ||
                 normLine.contains("grade a") ||
                 normLine.contains("grade b") ||
                 normLine.contains("grade c") ||
-                normLine.contains("grade s")
+                normLine.contains("grade s") ||
+                normLine.contains("recruit") ||
+                normLine.contains("friend list") ||
+                normLine.contains("ninja team")
             ) {
                 continue
             }
 
-            if (normLine.contains(normTarget) || (normTarget.contains(normLine) && normLine.length >= normTarget.length * 0.7)) {
+            if (normLine == normTarget ||
+                (normLine.contains(normTarget) && normTarget.length >= 6) ||
+                (normTarget.contains(normLine) && normLine.length >= normTarget.length * 0.80)
+            ) {
                 return line
             }
 
-            val lineTokens = normLine.split(" ").filter { it.isNotEmpty() }
+            val lineTokens = normLine.split(" ").filter { it.length >= 2 }
+            if (lineTokens.isEmpty()) continue
             var matchedKeys = 0
             for (kt in keyTokens) {
-                if (normLine.contains(kt) || lineTokens.any { tokenSimilarity(it, kt) >= 0.75f }) {
-                    matchedKeys++
+                val hit = lineTokens.any { lt ->
+                    lt == kt ||
+                        (kt.length >= 4 && lt.contains(kt)) ||
+                        (kt.length >= 4 && tokenSimilarity(lt, kt) >= 0.82f)
                 }
+                if (hit) matchedKeys++
             }
             val ratio = matchedKeys.toFloat() / keyTokens.size.toFloat()
-            if (ratio >= 0.75f && ratio > bestScore) {
+            // Strict token consensus: 100% required for 1-2 key words (e.g. "Save Temple", "Rock Village"),
+            // >= 80% for 3+ key words (e.g. "The Legendary Weapon", "Fierce Cats Gone Wild")!
+            val minRatio = if (keyTokens.size <= 2) 1.0f else 0.80f
+            if (ratio >= minRatio && ratio > bestScore) {
                 bestScore = ratio
                 bestLine = line
             }
@@ -246,20 +275,29 @@ object MissionOcrParser {
 
     /**
      * Parses Ninja Saga top-left HUD Level & XP bar (`Lv 84`, `5011484 / 7807145`).
-     * Distinguishes the XP bar from HP/CP/SP bars by vertical band (`y >= 28` in 480x288)
-     * and denominator magnitude (`maxXp >= 500` or largest ratio in HUD).
+     * Hardened against HP (`3810/3810`), CP (`3630/3630`), SP (`0/1160`), and Floating HUD noise:
+     * - NEVER trusts an isolated standalone number without a valid XP ratio `cur / max`.
+     * - REJECTS `cur >= max` (HP/CP are full at `cur == max`, whereas XP resets on level-up!).
+     * - Strictly prefers the XP vertical band (`y in 27..39`) and verifies `maxXp` against the XP curve!
      */
     fun parseHudXpAndLevel(lines: List<OcrLine>): HudXpReading? {
         if (lines.isEmpty()) return null
         var parsedLevel: Int? = null
         var bestCurXp: Long? = null
         var bestMaxXp: Long? = null
+        var bestInXpBand = false
 
         for (line in lines) {
             val raw = line.text.trim()
             if (raw.isEmpty()) continue
 
-            // 1. Check yellow Lv badge (upper-left corner x < 48, y < 18) or explicit "Lv XX"
+            // Ignore anything coming from our own Floating HUD overlay text
+            val normLow = raw.lowercase()
+            if (normLow.contains("nshub") || normLow.contains("run") || normLow.contains("avg") || normLow.contains("ms")) {
+                continue
+            }
+
+            // 1. Check yellow Lv badge (upper-left corner x < 46, y < 18) or explicit "Lv XX"
             val lvTag = LEVEL_TAG.find(raw)
             if (lvTag != null) {
                 val lv = lvTag.groupValues[1].toIntOrNull()
@@ -269,7 +307,7 @@ object MissionOcrParser {
                 if (num != null && num in 1..100) parsedLevel = num
             }
 
-            // 2. Check XP ratio `cur / max` inside the XP bar vertical band (y ≈ 28..39 in 480x288)
+            // 2. Check XP ratio `cur / max` inside the XP bar vertical band (y ≈ 28..38 in 480x288)
             val cleaned = raw
                 .replace('O', '0')
                 .replace('o', '0')
@@ -283,22 +321,33 @@ object MissionOcrParser {
                 val right = NON_DIGITS.replace(m.groupValues[2], "")
                 val cur = left.toLongOrNull()
                 val mx = right.toLongOrNull()
-                if (cur != null && mx != null && mx >= 100L && cur <= (mx * 1.05).toLong()) {
-                    // Prefer lines in the XP row (y in 27..40) or with larger max value (XP >> HP/CP/SP)
-                    val inXpBand = line.centerY in 27f..40f
+                // Reject HP/CP full bars (`cur == max`) and tiny SP bars (`y >= 39` or `cur == 0 && mx <= 2500`)!
+                if (cur != null && mx != null && mx >= 100L && cur < mx) {
+                    val inXpBand = line.centerY in 27f..38.5f
+                    if (!inXpBand && line.centerY < 26.5f) continue // HP / CP rows sit above y=26.5
+                    if (!inXpBand && line.centerY > 40.5f) continue // Below SP row
+                    if (cur == 0L && mx <= 3000L && line.centerY > 36.5f) continue // SP bar `0 / 1160`
+
                     val prevBest = bestMaxXp ?: 0L
-                    if (inXpBand || mx > prevBest && line.centerY >= 24f) {
-                        if (inXpBand || bestMaxXp == null || mx > prevBest * 2L) {
-                            bestCurXp = cur.coerceAtMost(mx)
-                            bestMaxXp = mx
-                        }
+                    if ((inXpBand && !bestInXpBand) || (inXpBand == bestInXpBand && mx > prevBest)) {
+                        bestCurXp = cur
+                        bestMaxXp = mx
+                        bestInXpBand = inXpBand
                     }
                 }
             }
         }
 
-        if (parsedLevel == null && bestMaxXp == null) return null
-        return HudXpReading(level = parsedLevel, currentXp = bestCurXp, maxXp = bestMaxXp)
+        // Strict anti-noise rule: NEVER return a bare standalone level guess without a verified XP bar!
+        if (bestMaxXp == null || bestCurXp == null) return null
+
+        // Cross-check maxXp against the verified Ninja Saga XP curve (±1.5%)
+        val inferred = com.nshub.mobile.engine.XpProgressTracker.inferLevelFromMaxXp(bestMaxXp)
+        if (inferred == null) return null
+
+        // If the small yellow Lv badge disagrees with exact maxXp curve, trust exact maxXp (not blurry 6px badge!)
+        val finalLevel = if (parsedLevel != null && parsedLevel == inferred) parsedLevel else inferred
+        return HudXpReading(level = finalLevel, currentXp = bestCurXp, maxXp = bestMaxXp)
     }
 
     /**

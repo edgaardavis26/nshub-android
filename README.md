@@ -1,9 +1,10 @@
-# ⚡ NSHUB Mobile (`v1.3.0` — Turbo Engine)
+# ⚡ NSHUB Mobile (`v1.4.0` — Turbo & Accuracy Edition)
 
 Bot farming **Ninja Saga** mandiri di Android & Cloud VPS 24 jam — **tanpa PC, tanpa root, tanpa server eksternal**, langsung jalan di atas game lewat Floating HUD & Accessibility Auto-Tap.
 
 ## Fitur Utama
 
+- **Akurasi Anti-Salah-Baca & Zero Fake Level-Up (`v1.4.0`)** — pemisahan ketat 4 popup centang hijau (`Level Up!` wajib banner putih, `Mission Success` wajib banner Success/OCR, `Victory` wajib banner Victory/OCR, tidak pernah mencuri `Mission Confirm`), konsensus multi-frame 3× untuk Level/XP (menolak angka HP/CP penuh & noise OCR), `2x–3x` upscaling bitmap OCR untuk resolusi kecil Cloud VPS, posisi default Floating HUD di bawah-kiri (tidak menimpa HUD Level/XP), Auto-Select Character 2-langkah yang akurat di semua rasio layar (anti-klik tombol hijau `Create`, klik tepat di tengah tombol `Play`), serta Mission Room OCR-primary anti-false-positive.
 - **Turbo Engine 18ms (Ultra-Responsif di HP & Cloud VPS)** — integral-image O(1) NCC matcher, fused 1-pass `crop+resize+grayscale`, `IntBuffer` bulk screen capture throttle 22ms anti-GC, pre-filter piksel hijau 0.04ms untuk popup, async background HUD XP OCR (0ms block di turn battle), cache OCR halaman Mission Room, serta pilihan **Mode Kecepatan** (`⚡ Turbo 18ms` / `⚖ Normal 40ms` / `🔋 Hemat 85ms`) + live `Scan ms` di HUD.
 - **Tahan Cloud VPS & Semua Resolusi Layar (`480×288`)** — auto-crop blackbar `5:3` anti-kepotong di `16:9` Cloud VPS, deteksi **`Level Up!`** 3-lapis (template 3-skala + lingkaran centang hijau + OCR `Level Up` & `Next level XP`), serta anti-salah-deteksi tooltip putih.
 - **Semua Misi + Hunting House + Eudemon Garden + Event Boss + Exam Mini-Game** — mendukung Grade S/A/B/C, **Misi Custom (OCR judul)**, Hunting House, Eudemon Garden (pilih boss + pindah halaman), Event Boss, dan Exam Mini-Game (Red Orb / Target cepat + solver pipa).

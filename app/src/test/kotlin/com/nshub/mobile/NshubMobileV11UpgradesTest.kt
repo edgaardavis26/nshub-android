@@ -113,9 +113,12 @@ class NshubMobileV11UpgradesTest {
         assertTrue("Expected XP% ~64.2%, got ${snap.xpPercent}", (snap.xpPercent ?: 0f) in 64.0f..64.4f)
         assertTrue("Expected ETA ~2183s, got ${snap.etaSeconds}", (snap.etaSeconds ?: 0.0) in 2100.0..2300.0)
 
-        // Genuine Level Up 84 -> 85 emits true
-        assertTrue(tracker.recordHudReading(HudXpReading(85, 12_000L, XpProgressTracker.xpRequiredForLevel(85)), 400_000L))
-        val afterUp = tracker.snapshot(85, 76_840, 60.0, 42, 400_000L)
+        // Genuine Level Up 84 -> 85 via HUD OCR requires 3 consecutive agreeing readings (zero single-frame glitch spam!)
+        val lv85Reading = HudXpReading(85, 12_000L, XpProgressTracker.xpRequiredForLevel(85))
+        assertFalse("1st HUD frame must not fire premature LevelUp", tracker.recordHudReading(lv85Reading, 400_000L))
+        assertFalse("2nd HUD frame must not fire premature LevelUp", tracker.recordHudReading(lv85Reading, 405_000L))
+        assertTrue("3rd consecutive agreeing HUD frame confirms real LevelUp", tracker.recordHudReading(lv85Reading, 410_000L))
+        val afterUp = tracker.snapshot(85, 76_840, 60.0, 42, 410_000L)
         assertTrue(afterUp.reachedTargetLevel)
         assertEquals(1, afterUp.levelUps)
     }
