@@ -424,6 +424,44 @@ object MissionOcrParser {
     }
 
     /**
+     * Parses Ninja Saga's white "Level Up!" popup (`Level Up!`, scroll badge `85`, `Next level: XP 8543017`).
+     * Returns `(newLevel, nextLevelXp)` if the Level Up screen is present, or null otherwise.
+     */
+    fun parseLevelUpScreen(lines: List<OcrLine>): Pair<Int?, Long?>? {
+        if (lines.isEmpty()) return null
+        val isLevelUp = lines.any { line ->
+            val n = normalize(line.text)
+            n.contains("level up") || n.contains("next level")
+        }
+        if (!isLevelUp) return null
+
+        var newLevel: Int? = null
+        var nextXp: Long? = null
+        val nextXpRegex = Regex("(?:xp|next\\s*level[^\\d]*)\\s*([\\d,.\\s]{3,12})", RegexOption.IGNORE_CASE)
+
+        for (line in lines) {
+            val raw = line.text.trim()
+            val norm = normalize(raw)
+            // Level badge sits inside the left scroll (x ≈ 100..210, y ≈ 100..165)
+            val cleaned = raw.replace('O', '0').replace('o', '0').replace('S', '5')
+            if (line.centerX in 80f..225f && line.centerY in 85f..185f) {
+                val lv = PURE_LEVEL.find(cleaned)?.groupValues?.get(1)?.toIntOrNull()
+                if (lv != null && lv in 2..100) newLevel = lv
+            }
+            // "Next level: XP 8543017"
+            if (norm.contains("xp") || norm.contains("next level")) {
+                val m = nextXpRegex.find(cleaned)
+                val digits = m?.groupValues?.get(1)?.let { NON_DIGITS.replace(it, "") }
+                val parsedXp = digits?.toLongOrNull()
+                if (parsedXp != null && parsedXp >= 500L) {
+                    nextXp = parsedXp
+                }
+            }
+        }
+        return newLevel to nextXp
+    }
+
+    /**
      * Checks if OCR text indicates a Boss / Jounin / Leader enemy name.
      */
     fun isBossEnemyName(raw: String): Boolean {

@@ -138,12 +138,15 @@ class XpProgressTracker {
         }
     }
 
-    fun recordLevelUpPopupDetected(): Boolean {
+    fun recordLevelUpPopupDetected(detectedNewLevel: Int? = null, detectedNextLevelXp: Long? = null): Boolean {
         val prev = currentLevel
+        val targetLv = detectedNewLevel?.takeIf { it in 2..100 }
+            ?: prev?.let { (it + 1).coerceAtMost(100) }
         levelUps++
-        if (prev != null && prev < 100) {
-            currentLevel = prev + 1
-            maxXp = xpRequiredForLevel(prev + 1)
+        if (targetLv != null) {
+            if (startLevel == null) startLevel = (targetLv - 1).coerceAtLeast(1)
+            currentLevel = targetLv
+            maxXp = detectedNextLevelXp?.takeIf { it >= 100L } ?: xpRequiredForLevel(targetLv)
             currentXp = 0L
         }
         return true
@@ -246,7 +249,7 @@ class XpProgressTracker {
     }
 
     companion object {
-        // Exact verified Ninja Saga XP-to-next-level anchors (including Lv 80 & Lv 84 from live Android HUD)
+        // Exact verified Ninja Saga XP-to-next-level anchors (including Lv 80, Lv 84 & Lv 85 from live Android/VPS!)
         private val KNOWN_LEVEL_XP: Map<Int, Long> = mapOf(
             44 to 178_850L,
             45 to 197_801L,
@@ -256,6 +259,7 @@ class XpProgressTracker {
             55 to 528_656L,
             80 to 5_437_326L,
             84 to 7_807_145L,
+            85 to 8_543_017L,
         )
 
         // Quadratic log-XP fit across all 8 verified anchors (±0.2% error across Lv 44..100)

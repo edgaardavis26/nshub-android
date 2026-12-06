@@ -18,13 +18,16 @@ import com.nshub.mobile.discord.DiscordRemoteCallbacks
 import com.nshub.mobile.discord.DiscordRemoteController
 import com.nshub.mobile.engine.MissionRunner
 import com.nshub.mobile.engine.RecoveryActions
+import com.nshub.mobile.engine.RoiProfileStat
 import com.nshub.mobile.engine.RunnerEvent
 import com.nshub.mobile.engine.RunnerMetrics
+import com.nshub.mobile.engine.SelfLearningBrain
 import com.nshub.mobile.engine.TapDispatcher
 import com.nshub.mobile.overlay.FloatingHudController
 import com.nshub.mobile.vision.AssetTemplateStore
 import com.nshub.mobile.vision.MlKitScreenTextOcr
 import com.nshub.mobile.vision.RgbFrame
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,11 +46,12 @@ data class BotRuntimeState(
     val dimActive: Boolean = false,
     val templatesLoaded: Int = 0,
     val metrics: RunnerMetrics = RunnerMetrics(),
+    val roiTopProfiles: List<RoiProfileStat> = emptyList(),
 )
 
 /**
  * Foreground service hosting MediaProjection capture, the pure-Kotlin MissionRunner loop,
- * draggable Floating HUD Overlay, Auto-Reconnect relauncher, and Discord Notifier + Remote Bot.
+ * draggable Floating HUD Overlay, Auto-Reconnect relauncher, Self-Learning Brain, and Discord Bot.
  */
 class BotForegroundService : Service() {
 
@@ -56,6 +60,7 @@ class BotForegroundService : Service() {
     private var hudController: FloatingHudController? = null
     private var templateStore: AssetTemplateStore? = null
     private var ocrEngine: MlKitScreenTextOcr? = null
+    private var brain: SelfLearningBrain? = null
     private var runner: MissionRunner? = null
     private var discordRemote: DiscordRemoteController? = null
     private var loopJob: Job? = null
@@ -156,7 +161,8 @@ class BotForegroundService : Service() {
 
         val store = templateStore ?: AssetTemplateStore.loadFromAssets(this).also { templateStore = it }
         val ocr = ocrEngine ?: MlKitScreenTextOcr().also { ocrEngine = it }
-        val r = runner ?: MissionRunner(store, ocr = ocr).also { runner = it }
+        val br = brain ?: SelfLearningBrain(File(filesDir, "nshub_brain.json")).also { brain = it }
+        val r = runner ?: MissionRunner(store, ocr = ocr, brain = br).also { runner = it }
         r.resetSession()
 
         captureManager?.stop()
@@ -226,6 +232,10 @@ class BotForegroundService : Service() {
 
                 override fun captureLatestFrame(): RgbFrame? =
                     captureManager?.getLatestFrame() ?: lastCapturedFrame
+
+                override fun roiReport(): String = brain?.formatRoiReport() ?: "Belum ada data ROI."
+
+                override fun brainReport(): String = brain?.formatBrainReport() ?: "Belum ada data Brain."
             },
         )
         remote.start()
@@ -402,6 +412,22 @@ class BotForegroundService : Service() {
                     relaunchNinjaSagaApp()
                 }
 
+                is RunnerEvent.SwitchCharacterRequested -> {
+                    val updated = cfg.copy(characterSlot = ev.nextSlot)
+                    BotConfig.save(this@BotForegroundService, updated)
+                    if (webhook.isNotEmpty()) {
+                        sendDiscordAsync(
+                            webhookUrl = webhook,
+                            title = "🔁 Fleet Mode — Pindah ke Slot Karakter ${ev.nextSlot}",
+                            description = DiscordNotifier.formatStatusDescription(updated, metrics, isRunningBot, extraNote = ev.reason),
+                            color = 0x38BDF8,
+                            frame = if (cfg.discordIncludeScreenshot) frame else null,
+                        )
+                    }
+                    runner?.resetRecoveryState()
+                    relaunchNinjaSagaApp()
+                }
+
                 is RunnerEvent.TargetReached -> {
                     isRunningBot = false
                     if (webhook.isNotEmpty()) {
@@ -473,6 +499,7 @@ class BotForegroundService : Service() {
             dimActive = dimEnabled,
             templatesLoaded = templateStore?.size() ?: 0,
             metrics = m,
+            roiTopProfiles = brain?.topRoiProfiles(5).orEmpty(),
         )
         _runtimeState.value = st
         hudController?.update(isRunningBot, m, dimEnabled)

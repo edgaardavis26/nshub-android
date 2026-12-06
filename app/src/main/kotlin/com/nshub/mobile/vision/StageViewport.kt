@@ -98,24 +98,19 @@ data class StageViewport(
                 return base
             }
 
-            val midX0 = (w * 0.35).toInt()
-            val midX1 = (w * 0.65).toInt()
-            var topY = 0
-            var botY = h - 1
-            for (y in 0 until h step 2) {
-                if (rowHasContent(frame, y, midX0, midX1)) {
-                    topY = y
-                    break
-                }
-            }
-            for (y in h - 1 downTo topY step 2) {
-                if (rowHasContent(frame, y, midX0, midX1)) {
-                    botY = y
-                    break
-                }
-            }
-            val activeH = (botY - topY + 1).coerceAtLeast((h * 0.75).toInt())
+            // On landscape widescreen (ratio >= 5:3, e.g. phone 20:9 or Cloud VPS 16:9),
+            // Ninja Saga fills 100% of screen height (top=0, height=h) with blackbars only on left/right.
+            // NEVER shrink activeH based on black top/bottom rows (Level Up! & Cutscenes have black headers,
+            // which previously shrank expectedW by ~15% and clipped the green checkmark on Cloud VPS!).
+            val topY = 0
+            val botY = h - 1
+            val activeH = h
             val expectedW = (activeH * FLASH_ASPECT).roundToInt().coerceIn(1, w)
+
+            // Only re-center horizontally when blackbars are wide enough (> 6% of width)
+            if ((w - expectedW) < (w * 0.08).toInt()) {
+                return base
+            }
 
             val scanY0 = topY + (activeH * 0.72).toInt()
             val scanY1 = (topY + (activeH * 0.92).toInt()).coerceAtMost(botY)
@@ -147,7 +142,7 @@ data class StageViewport(
             if (bestRunStart >= 0 && bestRunLen >= (expectedW * 0.85).toInt() && bestRunLen <= (expectedW * 1.15).toInt()) {
                 val detectedCenter = bestRunStart + bestRunLen / 2
                 val alignedLeft = (detectedCenter - expectedW / 2).coerceIn(0, w - expectedW)
-                if (abs(alignedLeft - base.left) <= (w * 0.15).toInt()) {
+                if (abs(alignedLeft - base.left) <= (w * 0.12).toInt()) {
                     return StageViewport(
                         screenWidth = w,
                         screenHeight = h,
@@ -159,12 +154,7 @@ data class StageViewport(
                 }
             }
 
-            return base.copy(
-                top = topY,
-                height = activeH,
-                width = expectedW,
-                left = ((w - expectedW) / 2).coerceIn(0, w - expectedW),
-            )
+            return base
         }
 
         private fun rowHasContent(frame: RgbFrame, y: Int, x0: Int, x1: Int): Boolean {

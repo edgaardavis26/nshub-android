@@ -10,6 +10,7 @@ import com.nshub.mobile.config.ChargeCombatScope
 import com.nshub.mobile.config.CombatPreset
 import com.nshub.mobile.config.DisplayAspectMode
 import com.nshub.mobile.config.EnemyTargetPriority
+import com.nshub.mobile.config.EudemonMonster
 import com.nshub.mobile.config.MissionGrade
 import com.nshub.mobile.config.MissionMode
 import com.nshub.mobile.config.RecruitMode
@@ -41,6 +42,16 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     val accessibilityConnected: StateFlow<Boolean> = NshubAccessibilityService.isConnected
     val runtimeState: StateFlow<BotRuntimeState> = BotForegroundService.runtimeState
+
+    init {
+        // Quietly auto-check GitHub Releases on launch so user sees instant update banner when a new APK is out
+        viewModelScope.launch {
+            val res = AppUpdater.checkLatestRelease()
+            if (res is UpdateUiState.Available) {
+                _updateState.value = res
+            }
+        }
+    }
 
     fun refreshPermissions() {
         _overlayGranted.value = Settings.canDrawOverlays(getApplication())
@@ -106,12 +117,25 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     fun setMissionMode(mode: MissionMode) = updateConfig { copy(missionMode = mode) }
     fun setCustomMissionGrade(grade: MissionGrade) = updateConfig { copy(customMissionGrade = grade) }
     fun setCustomMissionTitle(title: String) = updateConfig { copy(customMissionTitle = title) }
+    fun setEudemonMonster(monster: EudemonMonster) = updateConfig { copy(eudemonMonster = monster) }
     fun setCombatPreset(preset: CombatPreset) = updateConfig { copy(combatPreset = preset) }
+    fun setCombatScriptText(script: String) = updateConfig { copy(combatScriptText = script) }
     fun setEnemyTargetPriority(priority: EnemyTargetPriority) = updateConfig { copy(enemyTargetPriority = priority) }
     fun setChargeCombatScope(scope: ChargeCombatScope) = updateConfig { copy(chargeCombatScope = scope) }
     fun setAllowCharge(enabled: Boolean) = updateConfig { copy(allowCharge = enabled) }
     fun setChargeThreshold(percent: Int) = updateConfig { copy(chargeBelowCpPercent = percent.coerceIn(0, 80)) }
     fun setFinisherAttackHpPercent(percent: Int) = updateConfig { copy(finisherAttackHpPercent = percent.coerceIn(0, 45)) }
+    fun setAutoClaimVillagePopups(enabled: Boolean) = updateConfig { copy(autoClaimVillagePopups = enabled) }
+    fun setFleetModeEnabled(enabled: Boolean) = updateConfig { copy(fleetModeEnabled = enabled) }
+    fun setFleetRunsPerChar(runs: Int) = updateConfig { copy(fleetRunsPerChar = runs.coerceIn(1, 500)) }
+    fun toggleFleetSlot(slot: Int) = updateConfig {
+        val next = if (slot in fleetSlots) {
+            (fleetSlots - slot).ifEmpty { listOf(slot) }
+        } else {
+            (fleetSlots + slot).distinct().sorted()
+        }
+        copy(fleetSlots = next)
+    }
 
     fun setCustomSlotOrder(raw: String) {
         val parsed = raw.split(",")

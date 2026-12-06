@@ -4,6 +4,8 @@ import com.nshub.mobile.config.BotConfig
 import com.nshub.mobile.config.ChargeCombatScope
 import com.nshub.mobile.config.CombatPreset
 import com.nshub.mobile.config.EnemyTargetPriority
+import com.nshub.mobile.engine.CombatScriptEngine
+import com.nshub.mobile.engine.ParsedCombatScript
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -413,8 +415,15 @@ object BattleAnalyzer {
     /**
      * Detects a giant white Ninja Saga jutsu description tooltip box (e.g. from tapping a disabled/cooldown
      * jutsu on touchscreen) that covers the Attack/Charge/Jutsu buttons in canonical 480x288 space.
+     * Explicitly EXCLUDES full-width white "Level Up!" popups (which are bright white in the upper half too!).
      */
     fun hasBlockingWhiteTooltip(frame: RgbFrame): Boolean {
+        // Guard: "Level Up!" popup has >35% pure white across the upper band (y=45..118),
+        // whereas a battle jutsu tooltip sits strictly in the lower half over dark battle sky/ground.
+        if (measureWhiteFraction(frame, 80, 45, 400, 118) >= 0.22f) {
+            return false
+        }
+
         val x0 = 95.coerceIn(0, frame.width - 1)
         val x1 = 385.coerceIn(x0, frame.width - 1)
         val y0 = 145.coerceIn(0, frame.height - 1)
@@ -436,6 +445,101 @@ object BattleAnalyzer {
             y += 2
         }
         return pureWhite >= 1250
+    }
+
+    /**
+     * Returns true when the frame looks like Ninja Saga's full-width white "Level Up!" banner
+     * (bright white across both upper & lower central regions).
+     */
+    fun looksLikeWhiteLevelUpBanner(frame: RgbFrame): Boolean {
+        val upper = measureWhiteFraction(frame, 60, 46, 420, 128)
+        val lower = measureWhiteFraction(frame, 60, 138, 420, 224)
+        return upper >= 0.26f && lower >= 0.35f
+    }
+
+    /**
+     * Pure-color circular Green Checkmark OK detector (works at ANY resolution — phone or low-res Cloud VPS!).
+     * Locates Ninja Saga's circular green check button (Level Up!, Mission Success, Victory, Confirm)
+     * inside lower/right popup region (`x = 120..474, y = 130..272`).
+     */
+    fun detectGreenCheckCircle(
+        frame: RgbFrame,
+        xMin: Int = 120,
+        yMin: Int = 130,
+        xMax: Int = 474,
+        yMax: Int = 272,
+    ): Pair<Float, Float>? {
+        val x0 = xMin.coerceIn(10, frame.width - 12)
+        val x1 = xMax.coerceIn(x0 + 1, frame.width - 11)
+        val y0 = yMin.coerceIn(10, frame.height - 12)
+        val y1 = yMax.coerceIn(y0 + 1, frame.height - 11)
+
+        var bestScore = 0f
+        var bestX = -1f
+        var bestY = -1f
+        val half = 12 // 25x25 sampling window matches 24..38px green checkmark circles across scales
+
+        var cy = y0 + half
+        while (cy <= y1 - half) {
+            var cx = x0 + half
+            while (cx <= x1 - half) {
+                var greenCnt = 0
+                var whiteCnt = 0
+                var total = 0
+                for (dy in -half..half step 2) {
+                    for (dx in -half..half step 2) {
+                        if (dx * dx + dy * dy > half * half) continue
+                        val px = frame.pixel(cx + dx, cy + dy)
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        if (g >= 95 && (g - r) >= 38 && (g - b) >= 38) {
+                            greenCnt++
+                        } else if (r >= 210 && g >= 210 && b >= 210) {
+                            whiteCnt++
+                        }
+                        total++
+                    }
+                }
+                val greenFrac = greenCnt.toFloat() / max(1, total).toFloat()
+                val whiteFrac = whiteCnt.toFloat() / max(1, total).toFloat()
+                if (greenFrac >= 0.42f && whiteFrac in 0.08f..0.46f) {
+                    val score = greenFrac + whiteFrac * 0.8f
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestX = cx.toFloat()
+                        bestY = cy.toFloat()
+                    }
+                }
+                cx += 4
+            }
+            cy += 4
+        }
+        return if (bestX > 0f) bestX to bestY else null
+    }
+
+    private fun measureWhiteFraction(frame: RgbFrame, xMin: Int, yMin: Int, xMax: Int, yMax: Int): Float {
+        val x0 = xMin.coerceIn(0, frame.width - 1)
+        val x1 = xMax.coerceIn(x0, frame.width - 1)
+        val y0 = yMin.coerceIn(0, frame.height - 1)
+        val y1 = yMax.coerceIn(y0, frame.height - 1)
+        var white = 0
+        var total = 0
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val px = frame.pixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (r > 240 && g > 240 && b > 240) white++
+                total++
+                x += 4
+            }
+            y += 4
+        }
+        return if (total > 0) white.toFloat() / total.toFloat() else 0f
     }
 
     /**
@@ -540,6 +644,12 @@ object BattleAnalyzer {
         return sum.toFloat() / a.size.toFloat()
     }
 
+    @Volatile
+    private var cachedScriptHash: Int = 0
+
+    @Volatile
+    private var cachedParsedScript: ParsedCombatScript? = null
+
     fun chooseAction(
         snapshot: BattleSnapshot,
         config: BotConfig,
@@ -547,6 +657,8 @@ object BattleAnalyzer {
         restrictionActive: Boolean,
         blockedSlots: Set<String> = emptySet(),
         targetedEnemyHpRatio: Float? = null,
+        turnNumber: Int = 1,
+        enemyName: String = "",
     ): BattleDecision {
         if (snapshot.sageModeActive) {
             return BattleDecision(
@@ -554,6 +666,29 @@ object BattleAnalyzer {
                 label = "Keluar Sage Mode",
                 tapX = snapshot.sageToggleX,
                 tapY = snapshot.sageToggleY,
+            )
+        }
+
+        if (config.combatPreset == CombatPreset.MARKDOWN_SCRIPT) {
+            val raw = config.combatScriptText
+            val hash = raw.hashCode()
+            val parsed = if (cachedScriptHash == hash && cachedParsedScript != null) {
+                cachedParsedScript!!
+            } else {
+                CombatScriptEngine.parse(raw).also {
+                    cachedScriptHash = hash
+                    cachedParsedScript = it
+                }
+            }
+            return CombatScriptEngine.evaluate(
+                script = parsed,
+                snapshot = snapshot,
+                battleNumber = battleNumber,
+                turnNumber = turnNumber.coerceAtLeast(1),
+                restrictionActive = restrictionActive,
+                blockedSlots = blockedSlots,
+                targetedEnemyHpRatio = targetedEnemyHpRatio,
+                enemyName = enemyName,
             )
         }
 
@@ -676,6 +811,10 @@ object BattleAnalyzer {
                     }
                     BattleDecision("attack", "Attack (Fallback)", snapshot.attackCenterX, snapshot.attackCenterY)
                 }
+            }
+
+            CombatPreset.MARKDOWN_SCRIPT -> {
+                BattleDecision("attack", "Script: Attack", snapshot.attackCenterX, snapshot.attackCenterY)
             }
         }
     }

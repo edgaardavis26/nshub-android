@@ -50,9 +50,11 @@ import com.nshub.mobile.config.ChargeCombatScope
 import com.nshub.mobile.config.CombatPreset
 import com.nshub.mobile.config.DisplayAspectMode
 import com.nshub.mobile.config.EnemyTargetPriority
+import com.nshub.mobile.config.EudemonMonster
 import com.nshub.mobile.config.MissionGrade
 import com.nshub.mobile.config.MissionMode
 import com.nshub.mobile.config.RecruitMode
+import com.nshub.mobile.engine.CombatScriptEngine
 import com.nshub.mobile.engine.XpProgressTracker
 import com.nshub.mobile.updater.UpdateUiState
 
@@ -72,16 +74,19 @@ fun MainScreen(
     val discordStatus by viewModel.discordTestStatus.collectAsStateWithLifecycle()
 
     var missionMenuOpen by remember { mutableStateOf(false) }
+    var eudemonMenuOpen by remember { mutableStateOf(false) }
     var presetMenuOpen by remember { mutableStateOf(false) }
     var targetPriorityMenuOpen by remember { mutableStateOf(false) }
     var chargeScopeMenuOpen by remember { mutableStateOf(false) }
 
     var customTitleText by remember(cfg.customMissionTitle) { mutableStateOf(cfg.customMissionTitle) }
+    var scriptEditorText by remember(cfg.combatScriptText) { mutableStateOf(cfg.combatScriptText) }
     var customOrderText by remember(cfg.customSlotOrder) { mutableStateOf(cfg.customSlotOrder.joinToString(", ")) }
     var customWave12Text by remember(cfg.customWave12Order) { mutableStateOf(cfg.customWave12Order.joinToString(", ")) }
     var recruitNamesText by remember(cfg.recruitFriendNames) { mutableStateOf(cfg.recruitFriendNames) }
     var targetLevelText by remember(cfg.targetLevel) { mutableStateOf(if (cfg.targetLevel > 0) cfg.targetLevel.toString() else "") }
     var targetRunsText by remember(cfg.targetRuns) { mutableStateOf(if (cfg.targetRuns > 0) cfg.targetRuns.toString() else "") }
+    var fleetRunsText by remember(cfg.fleetRunsPerChar) { mutableStateOf(cfg.fleetRunsPerChar.toString()) }
     var webhookText by remember(cfg.discordWebhookUrl) { mutableStateOf(cfg.discordWebhookUrl) }
     var botTokenText by remember(cfg.discordBotToken) { mutableStateOf(cfg.discordBotToken) }
     var channelIdText by remember(cfg.discordChannelId) { mutableStateOf(cfg.discordChannelId) }
@@ -273,6 +278,14 @@ fun MainScreen(
                             if (runtime.metrics.xpPerHour > 0) XpProgressTracker.formatCompactXp(runtime.metrics.xpPerHour.toLong()) else "--",
                         )
                     }
+                    if (runtime.roiTopProfiles.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "📈 Top ROI: ${runtime.roiTopProfiles.first().profileKey} (${XpProgressTracker.formatDurationShort(runtime.roiTopProfiles.first().avgSeconds)} · ${XpProgressTracker.formatCompactXp(runtime.roiTopProfiles.first().xpPerHour.toLong())}/j)",
+                            fontSize = 11.sp,
+                            color = Color(0xFF38BDF8),
+                        )
+                    }
                 }
             }
 
@@ -355,6 +368,33 @@ fun MainScreen(
                     )
                 }
 
+                if (cfg.missionMode == MissionMode.EUDEMON_GARDEN) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Target Boss Eudemon", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    Box {
+                        OutlinedButton(
+                            onClick = { eudemonMenuOpen = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(cfg.eudemonMonster.label, modifier = Modifier.weight(1f))
+                            Text("▼")
+                        }
+                        DropdownMenu(expanded = eudemonMenuOpen, onDismissRequest = { eudemonMenuOpen = false }) {
+                            EudemonMonster.entries.forEach { m ->
+                                DropdownMenuItem(
+                                    text = { Text(m.label) },
+                                    onClick = {
+                                        viewModel.setEudemonMonster(m)
+                                        eudemonMenuOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(10.dp))
                 Text("Preset Serangan", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(4.dp))
@@ -412,6 +452,37 @@ fun MainScreen(
                         },
                         label = { Text("Rotasi Combat 3+ / Boss (B1..B8, T1..T8, TALENT, ATTACK)") },
                         singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                if (cfg.combatPreset == CombatPreset.MARKDOWN_SCRIPT) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Muat Template Script PC:", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CombatScriptEngine.PRESET_SCRIPTS.entries.take(3).forEach { (name, body) ->
+                            OutlinedButton(
+                                onClick = {
+                                    scriptEditorText = body
+                                    viewModel.setCombatScriptText(body)
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(name.take(12), fontSize = 10.5.sp)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = scriptEditorText,
+                        onValueChange = {
+                            scriptEditorText = it
+                            viewModel.setCombatScriptText(it)
+                        },
+                        label = { Text("Aturan Bahasa Natural (.md)") },
+                        minLines = 5,
+                        maxLines = 9,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -591,6 +662,9 @@ fun MainScreen(
                 ToggleRow("Berhenti otomatis saat capai Target Level", cfg.stopAtTargetLevel) {
                     viewModel.setStopAtTargetLevel(it)
                 }
+                ToggleRow("Auto-Claim Popup Harian Desa (Kage Gift/Spin)", cfg.autoClaimVillagePopups) {
+                    viewModel.setAutoClaimVillagePopups(it)
+                }
                 ToggleRow("Auto-Reconnect & Watchdog Anti-Stuck", cfg.autoReconnectEnabled) {
                     viewModel.setAutoReconnectEnabled(it)
                 }
@@ -608,6 +682,52 @@ fun MainScreen(
                     ToggleRow("Auto-Relaunch game jika freeze total", cfg.autoRelaunchOnFreeze) {
                         viewModel.setAutoRelaunchOnFreeze(it)
                     }
+                }
+                Spacer(Modifier.height(4.dp))
+                ToggleRow("Fleet Mode (Auto-Ganti Slot Karakter)", cfg.fleetModeEnabled) {
+                    viewModel.setFleetModeEnabled(it)
+                }
+                if (cfg.fleetModeEnabled) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Rotasi:", fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        (1..6).forEach { slot ->
+                            val active = slot in cfg.fleetSlots
+                            Box(
+                                modifier = Modifier
+                                    .background(
+                                        if (active) Color(0xFF10B981).copy(alpha = 0.28f) else Color(0xFF1E293B),
+                                        RoundedCornerShape(6.dp),
+                                    )
+                                    .clickable { viewModel.toggleFleetSlot(slot) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    text = "$slot",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (active) Color(0xFF34D399) else Color.Gray,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = fleetRunsText,
+                        onValueChange = { raw ->
+                            val digits = raw.filter { it.isDigit() }.take(3)
+                            fleetRunsText = digits
+                            digits.toIntOrNull()?.let { viewModel.setFleetRunsPerChar(it) }
+                        },
+                        label = { Text("Ganti karakter tiap X misi selesai") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 Spacer(Modifier.height(4.dp))
                 Row(

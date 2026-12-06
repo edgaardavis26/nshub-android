@@ -15,6 +15,32 @@ enum class MissionGrade(val id: String, val label: String) {
     }
 }
 
+enum class EudemonMonster(
+    val id: String,
+    val label: String,
+    val templateKey: String,
+    val titleQuery: String,
+) {
+    KAMAITACHI("kamaitachi", "Kamaitachi", "eudemon_kamaitachi", "Kamaitachi"),
+    HELL_HORSE("hell_horse", "Hell Horse", "eudemon_hell_horse", "Hell Horse"),
+    KABUTOMUSHI_MUSHA("kabutomushi_musha", "Kabutomushi Musha", "eudemon_kabutomushi_musha", "Kabutomushi"),
+    KINKAKU_GINKAKU("kinkaku_ginkaku", "Kinkaku & Ginkaku", "eudemon_kinkaku_ginkaku", "Kinkaku"),
+    THUNDER_EAGLE("thunder_eagle", "Thunder Eagle", "eudemon_thunder_eagle", "Thunder Eagle");
+
+    companion object {
+        fun fromId(id: String?): EudemonMonster =
+            entries.firstOrNull { it.id == id } ?: KAMAITACHI
+
+        fun fromAlias(raw: String?): EudemonMonster? {
+            val k = raw?.trim()?.lowercase().orEmpty()
+            if (k.isEmpty()) return null
+            return entries.firstOrNull {
+                it.id == k || it.label.lowercase().contains(k) || it.titleQuery.lowercase().contains(k)
+            }
+        }
+    }
+}
+
 enum class MissionMode(
     val id: String,
     val label: String,
@@ -78,6 +104,42 @@ enum class MissionMode(
         rewardXp = 6880,
         rewardGold = 1400,
     ),
+    HUNTING_HOUSE(
+        id = "hunting_house",
+        label = "Hunting House (Auto-Boss Harian)",
+        grade = MissionGrade.NONE,
+        rowTemplate = null,
+        titleQuery = "",
+        rewardXp = 0,
+        rewardGold = 0,
+    ),
+    EUDEMON_GARDEN(
+        id = "eudemon_garden",
+        label = "Eudemon Garden (Auto-Farm Boss)",
+        grade = MissionGrade.NONE,
+        rowTemplate = null,
+        titleQuery = "",
+        rewardXp = 0,
+        rewardGold = 0,
+    ),
+    EVENT_BOSS(
+        id = "event_boss",
+        label = "Event Boss (Auto-Battle Event)",
+        grade = MissionGrade.NONE,
+        rowTemplate = null,
+        titleQuery = "",
+        rewardXp = 15000,
+        rewardGold = 0,
+    ),
+    EXAM_MINIGAME(
+        id = "exam_minigame",
+        label = "Exam Mini-Game (Red Orb / Target Cepat)",
+        grade = MissionGrade.NONE,
+        rowTemplate = null,
+        titleQuery = "",
+        rewardXp = 0,
+        rewardGold = 0,
+    ),
     CUSTOM_MISSION(
         id = "custom_mission",
         label = "Misi Custom (Cari Berdasarkan Judul OCR)",
@@ -111,6 +173,10 @@ enum class MissionMode(
                 "assassin", "assassins", "40", "ap", "assassins_plot" -> ASSASSINS_PLOT
                 "blacksmith", "bt", "30", "blacksmith_trouble" -> BLACKSMITH_TROUBLE
                 "rock", "rv", "25", "rock_village" -> ROCK_VILLAGE
+                "hunting", "hh", "hunting_house" -> HUNTING_HOUSE
+                "eudemon", "eg", "garden", "eudemon_garden" -> EUDEMON_GARDEN
+                "event", "turkey", "event_boss" -> EVENT_BOSS
+                "exam", "minigame", "orb", "target", "exam_minigame" -> EXAM_MINIGAME
                 "custom", "custom_mission" -> CUSTOM_MISSION
                 "battle", "auto", "auto_battle_only" -> AUTO_BATTLE_ONLY
                 else -> entries.firstOrNull { it.id.equals(k, ignoreCase = true) }
@@ -149,6 +215,11 @@ enum class CombatPreset(val id: String, val label: String, val description: Stri
         id = "custom_order",
         label = "Custom Per-Combat (C1–2 & C3+ Terpisah)",
         description = "Atur rotasi slot terpisah untuk Combat 1–2 dan Combat 3+ (dukung B1..B8, T1..T8, ATTACK, CHARGE).",
+    ),
+    MARKDOWN_SCRIPT(
+        id = "markdown_script",
+        label = "Script Bahasa Natural (.md ala PC)",
+        description = "Tulis aturan bebas seperti PC (misal: 'Combat 1 dan 2: Attack biasa', 'Jika CP < 20%, charge dulu').",
     );
 
     companion object {
@@ -207,7 +278,9 @@ data class BotConfig(
     val missionMode: MissionMode = MissionMode.THE_LEGENDARY_WEAPON,
     val customMissionGrade: MissionGrade = MissionGrade.GRADE_A,
     val customMissionTitle: String = "",
+    val eudemonMonster: EudemonMonster = EudemonMonster.KAMAITACHI,
     val combatPreset: CombatPreset = CombatPreset.LV80_ALA_EDGAR,
+    val combatScriptText: String = DEFAULT_MARKDOWN_SCRIPT,
     val customSlotOrder: List<String> = listOf("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "ATTACK"),
     val customWave12Order: List<String> = listOf("ATTACK"),
     val chargeBelowCpPercent: Int = 20,
@@ -222,10 +295,18 @@ data class BotConfig(
     val recruitFriendNames: String = "",
     val recruitTargetCount: Int = 2,
 
+    // Village Daily Auto-Claim Popups (Kage's Gift, Daily Spin, Emblem, Request Box)
+    val autoClaimVillagePopups: Boolean = true,
+
     // Target Level & XP Progress
     val targetLevel: Int = 0, // 0 = auto next level (currentLevel + 1)
     val stopAtTargetLevel: Boolean = false,
     val targetRuns: Int = 0,
+
+    // Fleet Mode (Auto-switch Character Slots 1..6 after N runs)
+    val fleetModeEnabled: Boolean = false,
+    val fleetSlots: List<Int> = listOf(1, 2),
+    val fleetRunsPerChar: Int = 10,
 
     // Auto-Reconnect & Anti-Stuck Watchdog
     val autoReconnectEnabled: Boolean = true,
@@ -263,12 +344,33 @@ data class BotConfig(
     companion object {
         private const val PREFS_NAME = "nshub_mobile_prefs"
 
+        const val DEFAULT_MARKDOWN_SCRIPT = """# Level 80 ala Edgar
+- Jangan pakai charge
+- Jika kena restriction, attack biasa
+
+## Combat 1 dan 2
+- Attack biasa
+
+## Combat 3
+- Jika HP musuh di bawah 15%, attack biasa
+- Pakai semua talent dulu, lalu slot 1-8
+
+## Fallback
+- Kalau semua cooldown, attack biasa"""
+
         private fun parseSlotList(raw: String?, fallback: List<String>): List<String> = raw
             ?.split(",")
             ?.map { it.trim().uppercase() }
             ?.filter { it.isNotEmpty() }
             ?.takeIf { it.isNotEmpty() }
             ?: fallback
+
+        private fun parseFleetSlots(raw: String?): List<Int> = raw
+            ?.split(",")
+            ?.mapNotNull { it.trim().toIntOrNull()?.takeIf { n -> n in 1..6 } }
+            ?.distinct()
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf(1, 2)
 
         fun load(context: Context): BotConfig {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -284,7 +386,9 @@ data class BotConfig(
                 missionMode = MissionMode.fromId(prefs.getString("mission_mode", null)),
                 customMissionGrade = MissionGrade.fromId(prefs.getString("custom_mission_grade", null)),
                 customMissionTitle = prefs.getString("custom_mission_title", "") ?: "",
+                eudemonMonster = EudemonMonster.fromId(prefs.getString("eudemon_monster", null)),
                 combatPreset = CombatPreset.fromId(prefs.getString("combat_preset", null)),
+                combatScriptText = prefs.getString("combat_script_text", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_MARKDOWN_SCRIPT,
                 customSlotOrder = parsedOrder,
                 customWave12Order = parsedWave12,
                 chargeBelowCpPercent = prefs.getInt("charge_below_cp", 20).coerceIn(0, 80),
@@ -296,9 +400,13 @@ data class BotConfig(
                 recruitMode = RecruitMode.fromId(prefs.getString("recruit_mode", null)),
                 recruitFriendNames = prefs.getString("recruit_friend_names", "") ?: "",
                 recruitTargetCount = prefs.getInt("recruit_target_count", 2).coerceIn(1, 2),
+                autoClaimVillagePopups = prefs.getBoolean("auto_claim_village_popups", true),
                 targetLevel = prefs.getInt("target_level", 0).coerceIn(0, 100),
                 stopAtTargetLevel = prefs.getBoolean("stop_at_target_level", false),
                 targetRuns = prefs.getInt("target_runs", 0).coerceAtLeast(0),
+                fleetModeEnabled = prefs.getBoolean("fleet_mode_enabled", false),
+                fleetSlots = parseFleetSlots(prefs.getString("fleet_slots", null)),
+                fleetRunsPerChar = prefs.getInt("fleet_runs_per_char", 10).coerceIn(1, 500),
                 autoReconnectEnabled = prefs.getBoolean("auto_reconnect_enabled", true),
                 stuckTimeoutSeconds = prefs.getInt("stuck_timeout_sec", 45).coerceIn(20, 300),
                 autoRelaunchOnFreeze = prefs.getBoolean("auto_relaunch_on_freeze", true),
@@ -324,7 +432,9 @@ data class BotConfig(
                 .putString("mission_mode", config.missionMode.id)
                 .putString("custom_mission_grade", config.customMissionGrade.id)
                 .putString("custom_mission_title", config.customMissionTitle)
+                .putString("eudemon_monster", config.eudemonMonster.id)
                 .putString("combat_preset", config.combatPreset.id)
+                .putString("combat_script_text", config.combatScriptText)
                 .putString("custom_slot_order", config.customSlotOrder.joinToString(","))
                 .putString("custom_wave12_order", config.customWave12Order.joinToString(","))
                 .putInt("charge_below_cp", config.chargeBelowCpPercent)
@@ -336,9 +446,13 @@ data class BotConfig(
                 .putString("recruit_mode", config.recruitMode.id)
                 .putString("recruit_friend_names", config.recruitFriendNames)
                 .putInt("recruit_target_count", config.recruitTargetCount)
+                .putBoolean("auto_claim_village_popups", config.autoClaimVillagePopups)
                 .putInt("target_level", config.targetLevel)
                 .putBoolean("stop_at_target_level", config.stopAtTargetLevel)
                 .putInt("target_runs", config.targetRuns)
+                .putBoolean("fleet_mode_enabled", config.fleetModeEnabled)
+                .putString("fleet_slots", config.fleetSlots.joinToString(","))
+                .putInt("fleet_runs_per_char", config.fleetRunsPerChar)
                 .putBoolean("auto_reconnect_enabled", config.autoReconnectEnabled)
                 .putInt("stuck_timeout_sec", config.stuckTimeoutSeconds)
                 .putBoolean("auto_relaunch_on_freeze", config.autoRelaunchOnFreeze)

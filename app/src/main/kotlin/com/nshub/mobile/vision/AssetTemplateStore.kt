@@ -28,11 +28,20 @@ class AssetTemplateStore(
             "btn_mission_next_page",
             "btn_mission_confirm_ok",
             "btn_attack",
+            "btn_level_up_ok",
             "btn_mission_success_ok",
             "btn_mission_victory_ok",
             "btn_recruit",
             "btn_recruit_error_ok",
             "btn_win_close",
+            "btn_hunting_house",
+            "btn_eudemon_garden",
+            "btn_eudemon_battle",
+            "btn_eudemon_page_next",
+            "btn_battle_green",
+            "btn_battle_orange",
+            "btn_event_turkey",
+            "eudemon_garden_header",
             "team_badge",
             "team_badge_0_2",
             "team_badge_1_2",
@@ -43,6 +52,13 @@ class AssetTemplateStore(
             "mission_assassins_plot",
             "mission_blacksmith_trouble",
             "mission_rock_village",
+        )
+
+        private val TRIPLE_SCALE_POPUPS = setOf(
+            "btn_level_up_ok",
+            "btn_mission_success_ok",
+            "btn_mission_victory_ok",
+            "btn_mission_confirm_ok",
         )
 
         private val SPLIT_MISSION_TITLES = setOf(
@@ -56,10 +72,14 @@ class AssetTemplateStore(
 
         private fun buildVariants(key: String, fullResBase: GrayTemplate): List<GrayTemplate> {
             val half = fullResBase.scaled(0.495f)
-            return if (key in DUAL_SCALE_TEMPLATES) {
-                listOf(half, fullResBase.scaled(0.465f))
-            } else {
-                listOf(half)
+            return when {
+                key in TRIPLE_SCALE_POPUPS -> listOf(
+                    half,
+                    fullResBase.scaled(0.450f),
+                    fullResBase.scaled(0.545f),
+                )
+                key in DUAL_SCALE_TEMPLATES -> listOf(half, fullResBase.scaled(0.465f))
+                else -> listOf(half)
             }
         }
 
